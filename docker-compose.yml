@@ -1,0 +1,55 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-finance_os}
+      POSTGRES_USER: ${POSTGRES_USER:-finance_os}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-finance_os}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - finance-os-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-finance_os} -d ${POSTGRES_DB:-finance_os}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: ./backend/FinanceOS.Api
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      ASPNETCORE_URLS: http://0.0.0.0:8080
+      ConnectionStrings__FinanceDb: Host=postgres;Port=5432;Database=${POSTGRES_DB:-finance_os};Username=${POSTGRES_USER:-finance_os};Password=${POSTGRES_PASSWORD:-finance_os}
+      FinanceOS__SeedDemoData: ${FINANCE_OS_SEED_DEMO_DATA:-false}
+      FinanceOS__DataProtectionKeyPath: /var/lib/finance-os/keys
+      FinanceOS__TimeZone: ${FINANCE_OS_TIME_ZONE:-America/Los_Angeles}
+      FinanceOS__SyncHours__0: ${FINANCE_OS_MORNING_SYNC_HOUR:-6}
+      FinanceOS__SyncHours__1: ${FINANCE_OS_EVENING_SYNC_HOUR:-18}
+      FinanceOS__CheckingFloor: ${FINANCE_OS_CHECKING_FLOOR:-2000}
+      FinanceOS__EmergencyFundTarget: ${FINANCE_OS_EMERGENCY_FUND_TARGET:-10000}
+      FinanceOS__MonthlyInvestmentContribution: ${FINANCE_OS_MONTHLY_INVESTMENT:-1750}
+      FinanceOS__PrimaryGoal: ${FINANCE_OS_PRIMARY_GOAL:-Property fund}
+      FinanceOS__PrimaryGoalTarget: ${FINANCE_OS_PRIMARY_GOAL_TARGET:-120000}
+      FinanceOS__PrimaryGoalDate: ${FINANCE_OS_PRIMARY_GOAL_DATE:-Jun 2030}
+      Plaid__ClientId: ${PLAID_CLIENT_ID:-}
+      Plaid__Secret: ${PLAID_SECRET:-}
+      Plaid__Environment: ${PLAID_ENVIRONMENT:-sandbox}
+      Cors__AllowedOrigins__0: http://localhost:3000
+      Cors__AllowedOrigins__1: http://localhost:4173
+    ports:
+      - "127.0.0.1:5050:8080"
+    volumes:
+      - finance-os-keys:/var/lib/finance-os/keys
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  finance-os-postgres:
+  finance-os-keys:
