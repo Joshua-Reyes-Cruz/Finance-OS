@@ -1,0 +1,32 @@
+const address = process.env.FINANCE_OS_URL || "http://127.0.0.1:3000";
+
+async function getJson(path) {
+  const response = await fetch(`${address}${path}`, {
+    headers: { Accept: "application/json" },
+  });
+  if (!response.ok) throw new Error(`${path} returned ${response.status}`);
+  return response.json();
+}
+
+try {
+  const health = await getJson("/health");
+  const setup = await getJson("/api/setup/status");
+  const snapshot = await getJson("/api/dashboard");
+
+  console.log(`Local app: ${health.status}`);
+  console.log(`SQLite: ${setup.databaseReady ? "ready" : "not ready"}`);
+  console.log(`Plaid keys: ${setup.plaidConfigured ? "present" : "missing"}`);
+  console.log(`Connection mode: ${setup.connectionMode}`);
+  console.log(`Storage: ${setup.storageProfile}`);
+  console.log(`OAuth return: ${setup.oauthConfigured ? "configured" : "not configured"}`);
+  console.log(`Institutions: ${setup.connectedInstitutions}`);
+  console.log(`Accounts: ${setup.connectedAccounts}`);
+  console.log(`Successful syncs: ${setup.successfulSyncs}`);
+  console.log(`Data mode: ${setup.dataMode}`);
+  console.log(`Dashboard metrics: ${snapshot.metrics.length}`);
+} catch {
+  console.error(
+    `Finance OS is not responding at ${address}. Run npm run dev in another terminal first.`,
+  );
+  process.exit(1);
+}

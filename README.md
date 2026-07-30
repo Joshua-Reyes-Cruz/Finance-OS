@@ -1,1 +1,220 @@
-# Finance-OS
+# Finance OS
+
+Know where every dollar is, automatically.
+
+Finance OS is a local-first personal finance dashboard for one user. It connects
+accounts through Plaid, stores normalized data on your computer, and answers:
+
+- What is my net worth?
+- How much cash and credit-card debt do I have?
+- How much did I earn and spend this month?
+- Where did the money go?
+- Which subscriptions are active?
+- What changed, what looks unusual, and what may happen next?
+- How could contribution choices affect long-term investment growth?
+
+The MVP deliberately does **not** include budgets, bill payment, tax filing,
+credit scores, trading, crypto wallets, multi-user households, or an AI chat.
+
+## The simplified local architecture
+
+```mermaid
+flowchart LR
+  P[Plaid] --> N[Node + Vite]
+  N --> S[(SQLite)]
+  N --> U[Finance dashboard]
+```
+
+There is one command and one local process:
+
+```bash
+npm run dev
+```
+
+The dashboard and API share `http://127.0.0.1:3000`. SQLite, encrypted Plaid
+access tokens, and the encryption keys stay under the ignored `.finance-os`
+folder. Sandbox and real accounts use different databases and different
+encryption keys. Docker, PostgreSQL, .NET, and a public backend are not required.
+
+The hosted Site remains a sample-data demo. Real credentials and financial
+records are used only by the local mode.
+
+## Fastest Windows setup
+
+Requirements:
+
+- [Node.js 24 LTS](https://nodejs.org/)
+- Plaid Sandbox Client ID and secret
+- No Docker
+- No .NET SDK
+- No PostgreSQL
+
+After downloading or cloning this repository, double-click:
+
+```text
+START_FINANCE_OS.cmd
+```
+
+The launcher installs dependencies the first time, creates `.env.local`, opens
+that file in Notepad when Plaid Sandbox keys are missing, and starts the app.
+It always opens the isolated Sandbox vault. Open:
+
+```text
+http://127.0.0.1:3000/setup
+```
+
+Stop Finance OS by pressing `Ctrl+C` in its terminal.
+
+After Plaid Trial or Production access is approved, use:
+
+```text
+START_REAL_DATA.cmd
+```
+
+Real-data mode requires a separate Production secret and an explicit
+acknowledgement in `.env.local`. It writes to `.finance-os/real/finance-os.db`
+with `.finance-os/real/token.key`; it never opens the Sandbox database.
+
+## Manual setup on Windows, macOS, or Linux
+
+Run these commands from the folder containing this README and `package.json`:
+
+```bash
+npm ci
+npm run setup
+```
+
+Open `.env.local` and fill in:
+
+```dotenv
+PLAID_CLIENT_ID=your_client_id
+PLAID_SANDBOX_SECRET=your_sandbox_secret
+```
+
+Do not paste these values into chat, GitHub, screenshots, or source files.
+Then run:
+
+```bash
+npm run local:check
+npm run dev
+```
+
+Open `http://127.0.0.1:3000/setup`, select **Connect account**, and use Plaid's
+fake Sandbox institution credentials:
+
+```text
+user_good
+pass_good
+```
+
+Verify the running app from a second terminal:
+
+```bash
+npm run local:verify
+```
+
+See [Local Plaid setup](docs/LOCAL_PLAID_SETUP.md) for the full walkthrough and
+troubleshooting guide.
+
+See [Real-data setup](docs/REAL_DATA_SETUP.md) before connecting a real
+institution. Some OAuth institutions require an allowlisted HTTPS return URI;
+Finance OS includes the `/oauth` return route but does not expose the rest of
+the local application automatically.
+
+## Updates without losing local data
+
+`.env.local` and `.finance-os/` are ignored by Git, so source updates do not
+replace credentials, databases, or encryption keys. A Git-backed installation
+can update by double-clicking:
+
+```text
+UPDATE_FINANCE_OS.cmd
+```
+
+ZIP installations need a one-time transition to the GitHub-backed folder. See
+[GitHub updates](docs/GITHUB_UPDATES.md).
+
+## What synchronizes
+
+After each Plaid connection, Finance OS:
+
+1. exchanges the short-lived public token;
+2. encrypts the returned Plaid access token with AES-256-GCM;
+3. synchronizes accounts and balances;
+4. applies incremental transaction updates using Plaid's cursor;
+5. imports supported recurring-charge streams;
+6. imports supported investment holdings;
+7. records an observed balance snapshot; and
+8. recalculates the dashboard, forecasts, insights, and projections.
+
+Sync also runs when **Sync now** is selected and, while the local app is open,
+at the configured daily synchronization time.
+
+## Screens included
+
+- **Overview:** net worth, cash, investments, card debt, income, spending,
+  net-worth growth, cash flow, forecast, categories, and recent transactions
+- **Accounts:** every institution and account with balances and sync times
+- **Transactions:** searchable, filterable activity across connected accounts
+- **Spending:** category and month-over-month charts
+- **Investments:** holdings, allocation, gains, and 3%/7%/10% projections
+- **Planning:** adjustable contribution and one-time-investment scenarios
+- **Subscriptions:** Plaid-supported recurring charges
+- **Insights:** deterministic observations grounded in local data
+- **Timeline:** transactions and sync events in chronological order
+- **Local setup:** safe readiness checks without displaying credential values
+
+## Privacy and security boundary
+
+- Vite binds to `127.0.0.1`; the local API is not intentionally exposed to the
+  public internet or your LAN.
+- `.env.local`, `.finance-os/`, SQLite files, and key files are ignored by Git.
+- The Sandbox database and real-data database are mode-stamped; Finance OS
+  refuses to open either database from the other mode.
+- Access tokens are encrypted before database persistence.
+- API credentials are sent only from the local Node process to Plaid over HTTPS.
+- The browser never receives the Plaid Client ID, secret, or access token.
+- The hosted demo has no connection to the local database.
+
+Local-only software still depends on the security of the computer. Use full-disk
+encryption, a strong OS login, automatic security updates, and normal malware
+protection. Do not copy `.env.local`, `token.key`, or `finance-os.db` into
+cloud-synced or public folders without an intentional encrypted backup plan.
+
+## Truthfulness boundaries
+
+- Real net-worth history begins with the first observed balance snapshot. The
+  app does not invent historical investment values.
+- Income is counted only when a positive transaction has income or payroll
+  evidence. Transfers are excluded from income and spending.
+- Recurring charges and holdings depend on what the selected Plaid Item and
+  products make available.
+- Cash forecasts are transparent baselines, not guarantees.
+- Investment paths are illustrative scenarios, not financial advice.
+- Sandbox confirms the software flow with fake data. Real institutions require
+  Plaid Production access and may have OAuth or product-approval requirements.
+
+## Repository map
+
+```text
+app/                         routes
+components/                  dashboard views, charts, and Plaid Link UI
+lib/                         types, demo data, planning, and browser queries
+local-api/                   local SQLite API and Plaid synchronization
+scripts/*.mjs                cross-platform setup and verification
+tests/                       rendering and local Plaid pipeline tests
+docs/                        setup, architecture, and roadmap
+backend/FinanceOS.Api/       legacy .NET/PostgreSQL reference; not required
+docker-compose.yml           legacy reference; not used by local startup
+```
+
+## Development checks
+
+```bash
+npm run lint
+npm test
+```
+
+`npm test` validates the hosted build, rendered routes, empty local state, token
+encryption, a mocked Plaid exchange, accounts, transactions, subscriptions,
+holdings, snapshots, and dashboard calculations.
