@@ -12,6 +12,17 @@ export type CashFlowPoint = {
   spending: number;
 };
 
+export type MoneyFlow = {
+  periodLabel: string;
+  externalIncome: number;
+  actualSpending: number;
+  netRetained: number;
+  internalTransfers: number;
+  matchedTransferCount: number;
+  reviewTransferCount: number;
+  classificationCoverage: number;
+};
+
 export type NetWorthPoint = {
   date: string;
   label: string;
@@ -128,10 +139,6 @@ export type SetupStatus = {
   databaseReady: boolean;
   plaidConfigured: boolean;
   plaidEnvironment: string;
-  connectionMode: "sandbox" | "real";
-  oauthConfigured: boolean;
-  realDataAcknowledged: boolean;
-  storageProfile: string;
   connectedInstitutions: number;
   connectedAccounts: number;
   successfulSyncs: number;
@@ -145,6 +152,7 @@ export type FinanceSnapshot = {
   asOf: string;
   metrics: Metric[];
   cashFlow: CashFlowPoint[];
+  moneyFlow: MoneyFlow;
   netWorthHistory: NetWorthPoint[];
   cashForecast: CashForecastPoint[];
   investmentProjection: InvestmentProjectionPoint[];
