@@ -200,6 +200,9 @@ test("Plaid exchange, sync, encryption, and dashboard calculations work together
       .get();
 
     assert.equal(link.linkToken, "link-sandbox-123");
+    const linkRequest = requests.find((request) => request.path === "/link/token/create");
+    assert.equal(linkRequest.body.transactions.days_requested, 730);
+    assert.deepEqual(linkRequest.body.optional_products, ["investments"]);
     assert.deepEqual(result, {
       institutions: 1,
       added: 2,
@@ -230,6 +233,9 @@ test("Plaid exchange, sync, encryption, and dashboard calculations work together
     assert.equal(snapshot.moneyFlow.externalIncome, 3000);
     assert.equal(snapshot.moneyFlow.actualSpending, 20);
     assert.equal(snapshot.moneyFlow.netRetained, 2980);
+    assert.equal(snapshot.moneyFlow.month, "2026-07");
+    assert.ok(snapshot.moneyFlowHistory.length >= 1);
+    assert.equal(snapshot.transactions[0].isoDate, "2026-07-27");
     assert.equal(snapshot.subscriptions[0].merchant, "Example Video");
     assert.equal(snapshot.holdings[0].symbol, "VTI");
     assert.equal(snapshot.holdings[0].allocation, 100);
