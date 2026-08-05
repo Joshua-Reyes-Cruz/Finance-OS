@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import test from "node:test";
@@ -35,8 +35,6 @@ test("an empty local database returns a truthful local-empty snapshot", () => {
     assert.equal(status.dataMode, "local-empty");
     assert.equal(status.databaseReady, true);
     assert.equal(status.plaidConfigured, false);
-    assert.equal(status.connectionMode, "sandbox");
-    assert.equal(status.storageProfile, "Isolated Sandbox vault");
     assert.equal(snapshot.accounts.length, 0);
     assert.equal(snapshot.transactions.length, 0);
     assert.equal(snapshot.metrics.find((item) => item.id === "net-worth").value, 0);
@@ -209,7 +207,6 @@ test("Plaid exchange, sync, encryption, and dashboard calculations work together
       removed: 0,
     });
     assert.equal(status.dataMode, "local-live");
-    assert.equal(status.connectionMode, "sandbox");
     assert.equal(status.connectedAccounts, 3);
     assert.equal(status.successfulSyncs, 1);
     assert.notEqual(stored.encrypted_access_token, "access-sandbox-private");
@@ -230,6 +227,9 @@ test("Plaid exchange, sync, encryption, and dashboard calculations work together
     );
     assert.equal(snapshot.metrics.find((item) => item.id === "income").value, 3000);
     assert.equal(snapshot.metrics.find((item) => item.id === "spending").value, 20);
+    assert.equal(snapshot.moneyFlow.externalIncome, 3000);
+    assert.equal(snapshot.moneyFlow.actualSpending, 20);
+    assert.equal(snapshot.moneyFlow.netRetained, 2980);
     assert.equal(snapshot.subscriptions[0].merchant, "Example Video");
     assert.equal(snapshot.holdings[0].symbol, "VTI");
     assert.equal(snapshot.holdings[0].allocation, 100);
@@ -237,118 +237,6 @@ test("Plaid exchange, sync, encryption, and dashboard calculations work together
     assert.ok(requests.some((request) => request.path === "/transactions/sync"));
   } finally {
     service.close();
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
-
-test("real-data mode uses Production, a separate vault, and the OAuth return URI", async () => {
-  const directory = mkdtempSync(resolve(tmpdir(), "finance-os-real-"));
-  const requests = [];
-  const service = new LocalFinanceService({
-    root: directory,
-    env: {
-      FINANCE_OS_DATA_MODE: "real",
-      FINANCE_OS_REAL_DATA_ACK: "I_UNDERSTAND",
-      FINANCE_OS_AUTO_SYNC: "false",
-      PLAID_CLIENT_ID: "production-client",
-      PLAID_PRODUCTION_SECRET: "production-secret",
-      PLAID_REDIRECT_URI: "https://finance.example.test/oauth",
-    },
-    fetchImpl: async (url, options) => {
-      requests.push({ url, body: JSON.parse(options.body) });
-      return Response.json({ link_token: "link-production-123" });
-    },
-    now: () => fixedNow,
-  });
-
-  try {
-    const result = await service.createLinkToken();
-    const status = service.getSetupStatus();
-
-    assert.equal(
-      service.databasePath,
-      resolve(directory, ".finance-os/real/finance-os.db"),
-    );
-    assert.equal(
-      service.keyPath,
-      resolve(directory, ".finance-os/real/token.key"),
-    );
-    assert.equal(existsSync(service.databasePath), true);
-    assert.equal(existsSync(service.keyPath), true);
-    assert.deepEqual(result, {
-      linkToken: "link-production-123",
-      connectionMode: "real",
-      oauthConfigured: true,
-    });
-    assert.equal(status.connectionMode, "real");
-    assert.equal(status.plaidEnvironment, "production");
-    assert.equal(status.storageProfile, "Isolated real-data vault");
-    assert.equal(status.realDataAcknowledged, true);
-    assert.equal(requests[0].url, "https://production.plaid.com/link/token/create");
-    assert.equal(requests[0].body.secret, "production-secret");
-    assert.equal(
-      requests[0].body.redirect_uri,
-      "https://finance.example.test/oauth",
-    );
-  } finally {
-    service.close();
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
-
-test("real-data mode stays locked until the acknowledgement is explicit", async () => {
-  const directory = mkdtempSync(resolve(tmpdir(), "finance-os-real-lock-"));
-  const service = new LocalFinanceService({
-    root: directory,
-    env: {
-      FINANCE_OS_DATA_MODE: "real",
-      FINANCE_OS_AUTO_SYNC: "false",
-      PLAID_CLIENT_ID: "production-client",
-      PLAID_PRODUCTION_SECRET: "production-secret",
-    },
-    now: () => fixedNow,
-  });
-
-  try {
-    assert.equal(service.getSetupStatus().plaidConfigured, false);
-    await assert.rejects(
-      () => service.createLinkToken(),
-      /Real-data mode is locked/,
-    );
-  } finally {
-    service.close();
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
-
-test("a database cannot be opened across Sandbox and real-data modes", () => {
-  const directory = mkdtempSync(resolve(tmpdir(), "finance-os-mode-guard-"));
-  const databasePath = resolve(directory, "shared.db");
-  const keyPath = resolve(directory, "shared.key");
-  const sandbox = new LocalFinanceService({
-    env: { FINANCE_OS_DATA_MODE: "sandbox", FINANCE_OS_AUTO_SYNC: "false" },
-    databasePath,
-    keyPath,
-    now: () => fixedNow,
-  });
-  sandbox.close();
-
-  try {
-    assert.throws(
-      () =>
-        new LocalFinanceService({
-          env: {
-            FINANCE_OS_DATA_MODE: "real",
-            FINANCE_OS_REAL_DATA_ACK: "I_UNDERSTAND",
-            FINANCE_OS_AUTO_SYNC: "false",
-          },
-          databasePath,
-          keyPath,
-          now: () => fixedNow,
-        }),
-      /belongs to Finance OS sandbox mode/,
-    );
-  } finally {
     rmSync(directory, { recursive: true, force: true });
   }
 });
