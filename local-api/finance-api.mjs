@@ -30,10 +30,9 @@ const CATEGORY_COLORS = {
 
 const PLAID_HOSTS = {
   sandbox: "https://sandbox.plaid.com",
+  development: "https://development.plaid.com",
   production: "https://production.plaid.com",
 };
-
-const REAL_DATA_ACKNOWLEDGEMENT = "I_UNDERSTAND";
 
 class FinanceApiError extends Error {
   constructor(status, message) {
@@ -56,15 +55,6 @@ function booleanFrom(value, fallback = false) {
 function localPath(root, configuredPath, fallback) {
   const selected = configuredPath || fallback;
   return isAbsolute(selected) ? selected : resolve(root, selected);
-}
-
-function connectionModeFrom(env) {
-  const selected = String(env.FINANCE_OS_DATA_MODE || "").toLowerCase();
-  if (["real", "live", "production"].includes(selected)) return "real";
-  if (["sandbox", "test"].includes(selected)) return "sandbox";
-  return String(env.PLAID_ENVIRONMENT || "sandbox").toLowerCase() === "production"
-    ? "real"
-    : "sandbox";
 }
 
 function isoDate(date) {
@@ -282,31 +272,19 @@ export class LocalFinanceService {
     this.now = options.now ?? (() => new Date());
     this.root = options.root ?? process.cwd();
     this.timeZone = this.env.FINANCE_OS_TIME_ZONE || "America/Los_Angeles";
-    this.connectionMode = connectionModeFrom(this.env);
-    const realDataMode = this.connectionMode === "real";
     this.databasePath =
       options.databasePath ??
       localPath(
         this.root,
-        realDataMode
-          ? this.env.FINANCE_OS_REAL_DATABASE_PATH
-          : this.env.FINANCE_OS_SANDBOX_DATABASE_PATH ||
-              this.env.FINANCE_OS_DATABASE_PATH,
-        realDataMode
-          ? ".finance-os/real/finance-os.db"
-          : ".finance-os/finance-os.db",
+        this.env.FINANCE_OS_DATABASE_PATH,
+        ".finance-os/finance-os.db",
       );
     this.keyPath =
       options.keyPath ??
       localPath(
         this.root,
-        realDataMode
-          ? this.env.FINANCE_OS_REAL_ENCRYPTION_KEY_PATH
-          : this.env.FINANCE_OS_SANDBOX_ENCRYPTION_KEY_PATH ||
-              this.env.FINANCE_OS_ENCRYPTION_KEY_PATH,
-        realDataMode
-          ? ".finance-os/real/token.key"
-          : ".finance-os/token.key",
+        this.env.FINANCE_OS_ENCRYPTION_KEY_PATH,
+        ".finance-os/token.key",
       );
 
     if (this.databasePath !== ":memory:") {
@@ -320,41 +298,14 @@ export class LocalFinanceService {
   }
 
   get plaidEnvironment() {
-    return this.connectionMode === "real" ? "production" : "sandbox";
-  }
-
-  get plaidSecret() {
-    if (this.connectionMode === "real") {
-      return String(
-        this.env.PLAID_PRODUCTION_SECRET ||
-          (String(this.env.PLAID_ENVIRONMENT || "").toLowerCase() === "production"
-            ? this.env.PLAID_SECRET
-            : "") ||
-          "",
-      ).trim();
-    }
-    return String(
-      this.env.PLAID_SANDBOX_SECRET || this.env.PLAID_SECRET || "",
-    ).trim();
-  }
-
-  get plaidRedirectUri() {
-    return String(this.env.PLAID_REDIRECT_URI || "").trim();
-  }
-
-  get realDataAcknowledged() {
-    return (
-      this.connectionMode !== "real" ||
-      String(this.env.FINANCE_OS_REAL_DATA_ACK || "").trim() ===
-        REAL_DATA_ACKNOWLEDGEMENT
-    );
+    const selected = String(this.env.PLAID_ENVIRONMENT || "sandbox").toLowerCase();
+    return PLAID_HOSTS[selected] ? selected : "sandbox";
   }
 
   get plaidConfigured() {
     return Boolean(
       String(this.env.PLAID_CLIENT_ID || "").trim() &&
-        this.plaidSecret &&
-        this.realDataAcknowledged,
+        String(this.env.PLAID_SECRET || "").trim(),
     );
   }
 
@@ -473,11 +424,6 @@ export class LocalFinanceService {
         error TEXT
       );
 
-      CREATE TABLE IF NOT EXISTS local_metadata (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-      );
-
       CREATE INDEX IF NOT EXISTS ix_accounts_institution
         ON accounts(institution_id);
       CREATE INDEX IF NOT EXISTS ix_transactions_account_date
@@ -489,23 +435,6 @@ export class LocalFinanceService {
       CREATE INDEX IF NOT EXISTS ix_sync_history_completed
         ON sync_history(completed_at DESC);
     `);
-
-    const storedMode = this.db
-      .prepare("SELECT value FROM local_metadata WHERE key = 'connection_mode'")
-      .get()?.value;
-    if (storedMode && storedMode !== this.connectionMode) {
-      this.db.close();
-      throw new Error(
-        `This database belongs to Finance OS ${storedMode} mode and cannot be opened in ${this.connectionMode} mode.`,
-      );
-    }
-    this.db
-      .prepare(`
-        INSERT INTO local_metadata (key, value)
-        VALUES ('connection_mode', ?)
-        ON CONFLICT(key) DO NOTHING
-      `)
-      .run(this.connectionMode);
   }
 
   encryptToken(value) {
@@ -543,13 +472,9 @@ export class LocalFinanceService {
 
   async plaidPost(path, payload) {
     if (!this.plaidConfigured) {
-      const message =
-        this.connectionMode === "real" && !this.realDataAcknowledged
-          ? `Real-data mode is locked. Set FINANCE_OS_REAL_DATA_ACK=${REAL_DATA_ACKNOWLEDGEMENT} after reviewing the local security checklist.`
-          : `Plaid ${this.plaidEnvironment} credentials are not configured in .env.local.`;
       throw new FinanceApiError(
         503,
-        message,
+        "Plaid credentials are not configured in .env.local.",
       );
     }
 
@@ -567,11 +492,11 @@ export class LocalFinanceService {
         body: JSON.stringify({
           ...payload,
           client_id: this.env.PLAID_CLIENT_ID,
-          secret: this.plaidSecret,
+          secret: this.env.PLAID_SECRET,
         }),
         signal: controller.signal,
       });
-    } catch (error) {
+    } catch {
       if (error?.name === "AbortError") {
         throw new FinanceApiError(504, "Plaid took too long to respond.");
       }
@@ -598,26 +523,23 @@ export class LocalFinanceService {
   }
 
   async createLinkToken() {
-    const payload = {
+    const historyDays = Math.min(
+      730,
+      Math.max(30, numberFrom(this.env.FINANCE_OS_TRANSACTION_HISTORY_DAYS, 730)),
+    );
+    const response = await this.plaidPost("/link/token/create", {
       user: { client_user_id: "finance-os-local-user" },
       client_name: "Finance OS",
       products: ["transactions"],
-      additional_consented_products: ["investments"],
+      optional_products: ["investments"],
+      transactions: { days_requested: historyDays },
       country_codes: ["US"],
       language: "en",
-    };
-    if (this.plaidRedirectUri) {
-      payload.redirect_uri = this.plaidRedirectUri;
-    }
-    const response = await this.plaidPost("/link/token/create", payload);
+    });
     if (!response.link_token) {
       throw new FinanceApiError(502, "Plaid did not return a Link token.");
     }
-    return {
-      linkToken: response.link_token,
-      connectionMode: this.connectionMode,
-      oauthConfigured: Boolean(this.plaidRedirectUri),
-    };
+    return { linkToken: response.link_token };
   }
 
   async exchangePublicToken(publicToken) {
@@ -671,7 +593,18 @@ export class LocalFinanceService {
         createdAt,
       );
 
-    return this.syncInstitution(id);
+    const result = await this.syncInstitution(id);
+    // Plaid prepares initial transaction history asynchronously. Re-check in the
+    // background so a newly linked Item does not remain balance-only locally.
+    for (const delay of [15_000, 60_000]) {
+      const timer = setTimeout(() => {
+        void this.syncInstitution(id).catch((error) =>
+          console.error("[Finance OS] Historical transaction catch-up failed:", error?.message || error),
+        );
+      }, delay);
+      timer.unref?.();
+    }
+    return result;
   }
 
   syncAccounts(institutionId, accessToken) {
@@ -1086,13 +1019,6 @@ export class LocalFinanceService {
       databaseReady: true,
       plaidConfigured: this.plaidConfigured,
       plaidEnvironment: this.plaidEnvironment,
-      connectionMode: this.connectionMode,
-      oauthConfigured: Boolean(this.plaidRedirectUri),
-      realDataAcknowledged: this.realDataAcknowledged,
-      storageProfile:
-        this.connectionMode === "real"
-          ? "Isolated real-data vault"
-          : "Isolated Sandbox vault",
       connectedInstitutions,
       connectedAccounts,
       successfulSyncs,
@@ -1270,6 +1196,55 @@ export class LocalFinanceService {
         ),
       };
     });
+  }
+
+  buildMoneyFlow(transactions, currentMonth) {
+    const periodRows = transactions.filter(
+      (row) => !row.pending && row.date.slice(0, 7) === monthKey(currentMonth),
+    );
+    const transferRows = periodRows.filter(isTransfer);
+    const matchedRows = transferRows.filter((row) => row.reconciled_transfer);
+    const reviewRows = transferRows.filter((row) => !row.reconciled_transfer);
+    const internalTransfers = matchedRows.reduce(
+      (sum, row) => sum + Math.abs(numberFrom(row.amount)),
+      0,
+    ) / 2;
+    const classifiedRows = Math.max(periodRows.length - reviewRows.length, 0);
+    const classificationCoverage = periodRows.length
+      ? (classifiedRows / periodRows.length) * 100
+      : 100;
+
+    const income = periodRows
+      .filter(isIncome)
+      .reduce((sum, row) => sum + numberFrom(row.amount), 0);
+    const spending = Math.abs(
+      periodRows.filter(isSpending).reduce((sum, row) => sum + numberFrom(row.amount), 0),
+    );
+    const categories = Array.from(
+      periodRows.filter(isSpending).reduce((groups, row) => {
+        const name = humanizeCategory(row.category_primary);
+        groups.set(name, (groups.get(name) ?? 0) + Math.abs(numberFrom(row.amount)));
+        return groups;
+      }, new Map()),
+      ([name, amount]) => ({
+        name,
+        amount: Math.round(amount * 100) / 100,
+        color: CATEGORY_COLORS[name] || CATEGORY_COLORS.Other,
+      }),
+    ).sort((a, b) => b.amount - a.amount);
+    return {
+      month: monthKey(currentMonth),
+      periodLabel: formatDate(currentMonth, { month: "long", year: "numeric" }),
+      externalIncome: Math.round(income * 100) / 100,
+      actualSpending: Math.round(spending * 100) / 100,
+      netRetained: Math.round((income - spending) * 100) / 100,
+      internalTransfers: Math.round(internalTransfers * 100) / 100,
+      matchedTransferCount: Math.floor(matchedRows.length / 2),
+      reviewTransferCount: reviewRows.length,
+      classificationCoverage: Math.round(classificationCoverage * 10) / 10,
+      transactionCount: periodRows.length,
+      categories,
+    };
   }
 
   buildSubscriptions() {
@@ -1590,6 +1565,21 @@ export class LocalFinanceService {
     const netWorthInternal = this.buildNetWorthHistory(accounts, today);
     const prior = netWorthInternal.at(-2) ?? netWorthInternal.at(-1);
     const cashFlow = this.buildCashFlow(transactions, currentMonth);
+    const earliestMonth = transactions.length
+      ? startOfMonth(parseDate(transactions.at(-1).date))
+      : addMonths(currentMonth, -5);
+    const historyStart = earliestMonth < addMonths(currentMonth, -23)
+      ? addMonths(currentMonth, -23)
+      : earliestMonth;
+    const historyLength = Math.max(
+      1,
+      (currentMonth.getUTCFullYear() - historyStart.getUTCFullYear()) * 12 +
+        currentMonth.getUTCMonth() - historyStart.getUTCMonth() + 1,
+    );
+    const moneyFlowHistory = Array.from({ length: historyLength }, (_, offset) =>
+      this.buildMoneyFlow(transactions, addMonths(historyStart, offset)),
+    ).reverse();
+    const moneyFlow = moneyFlowHistory[0];
     const categories = Array.from(
       current
         .filter(isSpending)
@@ -1668,6 +1658,8 @@ export class LocalFinanceService {
         ),
       ],
       cashFlow,
+      moneyFlow,
+      moneyFlowHistory,
       netWorthHistory: netWorthInternal.map((point) => ({
         date: point.date,
         label: point.label,
@@ -1727,6 +1719,7 @@ export class LocalFinanceService {
         day: "numeric",
         year: "numeric",
       }),
+      isoDate: row.date,
       amount: numberFrom(row.amount),
       pending: Boolean(row.pending),
       paymentChannel: row.payment_channel ?? null,
@@ -1761,7 +1754,7 @@ export class LocalFinanceService {
         (pending === null || Boolean(row.pending) === pending)
       );
     });
-    return this.formatTransactions(rows.slice(0, 500));
+    return this.formatTransactions(rows.slice(0, 5000));
   }
 
   startAutomaticSync() {
@@ -1936,14 +1929,6 @@ async function routeRequest(service, request, response) {
 
 export function localFinanceApi(env = process.env) {
   const enabled = booleanFrom(env.NEXT_PUBLIC_FINANCE_API, false);
-  let oauthRedirectHost = null;
-  try {
-    oauthRedirectHost = env.PLAID_REDIRECT_URI
-      ? new URL(env.PLAID_REDIRECT_URI).hostname.toLowerCase()
-      : null;
-  } catch {
-    oauthRedirectHost = null;
-  }
   return {
     name: "finance-os-local-api",
     apply: "serve",
@@ -1953,27 +1938,13 @@ export function localFinanceApi(env = process.env) {
       service.startAutomaticSync();
       server.httpServer?.once("close", () => service.close());
       server.middlewares.use(async (request, response, next) => {
-        const requestUrl = new URL(
+        const pathname = new URL(
           request.url || "/",
           "http://127.0.0.1",
-        );
-        const pathname = requestUrl.pathname;
+        ).pathname;
         if (pathname !== "/health" && !pathname.startsWith("/api/")) {
           next();
           return;
-        }
-        const requestHost = String(request.headers.host || "")
-          .split(":")[0]
-          .toLowerCase();
-        if (
-          oauthRedirectHost &&
-          requestHost === oauthRedirectHost &&
-          !["127.0.0.1", "localhost"].includes(requestHost)
-        ) {
-          return jsonResponse(response, 404, {
-            title: "The public OAuth return cannot access local financial data.",
-            status: 404,
-          });
         }
         try {
           await routeRequest(service, request, response);

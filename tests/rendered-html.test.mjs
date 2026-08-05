@@ -60,3 +60,19 @@ test("renders Finance OS product content", async () => {
   assert.match(html, /Net worth trajectory/i);
   assert.match(html, /30-day cash outlook/i);
 });
+
+test("renders the money flow control page", async () => {
+  const workerUrl = new URL("../dist/server/index.js", import.meta.url);
+  workerUrl.searchParams.set("money-flow", `${process.pid}-${Date.now()}`);
+  const { default: worker } = await import(workerUrl.href);
+  const response = await worker.fetch(
+    new Request("http://localhost/money-flow", { headers: { accept: "text/html" } }),
+    { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } },
+    { waitUntil() {}, passThroughOnException() {} },
+  );
+  const html = await response.text();
+  assert.equal(response.status, 200);
+  assert.match(html, /Money Flow/i);
+  assert.match(html, /Every dollar in, every dollar out/i);
+  assert.match(html, /Actual uses of money/i);
+});

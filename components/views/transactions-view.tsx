@@ -1,6 +1,6 @@
 "use client";
 
-import { Download, Search, SlidersHorizontal, X } from "lucide-react";
+import { Download, RefreshCw, Search, SlidersHorizontal, X } from "lucide-react";
 import { useSearchParams } from "next/navigation";
 import { useMemo, useState } from "react";
 import { FinanceShell } from "@/components/finance-shell";
@@ -10,13 +10,16 @@ import { Input } from "@/components/ui/input";
 import {
   useFinanceData,
   useTransactionsData,
+  financeApiBase,
+  financeApiEnabled,
 } from "@/lib/use-finance-data";
 import { cn, formatSignedCurrency } from "@/lib/utils";
 
 export function TransactionsView() {
   const searchParams = useSearchParams();
   const { data } = useFinanceData();
-  const { data: transactions } = useTransactionsData();
+  const { data: transactions, isFetching, isError, refetch } = useTransactionsData();
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [search, setSearch] = useState(searchParams.get("q") ?? "");
   const [category, setCategory] = useState("All categories");
   const [account, setAccount] = useState("All accounts");
@@ -40,7 +43,7 @@ export function TransactionsView() {
           transaction.account.toLowerCase().includes(query);
         const matchesCategory = category === "All categories" || transaction.category === category;
         const matchesAccount = account === "All accounts" || transaction.account === account;
-        const transactionDate = new Date(transaction.date);
+        const transactionDate = new Date(`${transaction.isoDate ?? transaction.date}T12:00:00`);
         const matchesFrom =
           !fromDate || transactionDate >= new Date(`${fromDate}T00:00:00`);
         const matchesTo =
@@ -86,6 +89,20 @@ export function TransactionsView() {
     setMinimumAmount("");
     setMaximumAmount("");
     setPostingStatus("All activity");
+  }
+
+  async function syncNow() {
+    if (!financeApiEnabled) return;
+    setSyncMessage("Asking Plaid for new and historical transactions…");
+    try {
+      const response = await fetch(`${financeApiBase}/api/sync/plaid`, { method: "POST" });
+      if (!response.ok) throw new Error();
+      const result = await response.json() as { added: number; modified: number };
+      await refetch();
+      setSyncMessage(`Sync complete · ${result.added} new · ${result.modified} updated.`);
+    } catch {
+      setSyncMessage("Sync failed. Check the local API window for Plaid's message.");
+    }
   }
 
   function exportFilteredRows() {
@@ -140,7 +157,14 @@ export function TransactionsView() {
             <Download className="size-4" />
             Export
           </Button>
+          {financeApiEnabled ? (
+            <Button variant="outline" onClick={syncNow} disabled={isFetching}>
+              <RefreshCw className={`size-4 ${isFetching ? "animate-spin" : ""}`} />
+              Sync Plaid
+            </Button>
+          ) : null}
         </div>
+        {syncMessage ? <p className="mt-3 text-xs font-medium text-[#526171]">{syncMessage}</p> : null}
         {showFilters ? (
           <div className="mt-4 grid gap-3 border-t pt-4 sm:grid-cols-2 xl:grid-cols-6">
             <label className="text-[11px] font-semibold text-[#71808e]">
@@ -232,10 +256,15 @@ export function TransactionsView() {
               ))}
             </tbody>
           </table>
-          {filtered.length === 0 ? (
+          {isError ? (
             <div className="px-5 py-16 text-center">
-              <p className="font-semibold">No matching transactions</p>
-              <p className="mt-1 text-sm text-[#73808d]">Try another merchant or category.</p>
+              <p className="font-semibold">The transaction API could not be reached</p>
+              <p className="mt-1 text-sm text-[#73808d]">Keep the local API window open, then try Sync Plaid again.</p>
+            </div>
+          ) : filtered.length === 0 ? (
+            <div className="px-5 py-16 text-center">
+              <p className="font-semibold">{transactions.length ? "No matching transactions" : "No transactions have arrived yet"}</p>
+              <p className="mt-1 text-sm text-[#73808d]">{transactions.length ? "Try another merchant or category." : "Plaid builds initial history asynchronously. Click Sync Plaid again after a short wait."}</p>
             </div>
           ) : null}
         </div>

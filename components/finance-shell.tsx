@@ -8,6 +8,7 @@ import {
   Landmark,
   LayoutDashboard,
   Lightbulb,
+  Milestone,
   Menu,
   ReceiptText,
   Repeat2,
@@ -30,6 +31,7 @@ import {
 
 const navItems = [
   { href: "/", label: "Overview", icon: LayoutDashboard },
+  { href: "/money-flow", label: "Money Flow", icon: Milestone },
   { href: "/accounts", label: "Accounts", icon: Landmark },
   { href: "/transactions", label: "Transactions", icon: ReceiptText },
   { href: "/spending", label: "Spending", icon: BarChart3 },
@@ -56,18 +58,14 @@ export function FinanceShell({
   const dataMode = !financeApiEnabled
     ? "Demo data"
     : setup?.liveDataReady
-      ? setup.connectionMode === "real"
-        ? "Real local data"
-        : "Sandbox data"
+      ? "Live local data"
       : setupOffline
         ? "Local API offline"
-        : setup?.connectionMode === "real"
-          ? "Real-data setup"
-          : "Sandbox setup";
+        : "Local setup";
   const dataHealth = !financeApiEnabled
     ? "Explore safely with realistic sample accounts. Your local data is never sent to this demo."
     : setup?.liveDataReady
-      ? `${setup.connectedAccounts} ${setup.connectionMode === "real" ? "real" : "Sandbox"} accounts connected. Last sync ${setup.lastSync ?? "is pending"}.`
+      ? `${setup.connectedAccounts} accounts connected. Last sync ${setup.lastSync ?? "is pending"}.`
       : setupOffline
         ? "The dashboard cannot reach your local API. Open Local setup to diagnose it."
         : "The local stack is ready for your first Plaid connection.";
