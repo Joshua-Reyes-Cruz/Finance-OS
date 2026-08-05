@@ -13,6 +13,7 @@ export type CashFlowPoint = {
 };
 
 export type MoneyFlow = {
+  month: string;
   periodLabel: string;
   externalIncome: number;
   actualSpending: number;
@@ -21,6 +22,8 @@ export type MoneyFlow = {
   matchedTransferCount: number;
   reviewTransferCount: number;
   classificationCoverage: number;
+  transactionCount: number;
+  categories: SpendingCategory[];
 };
 
 export type NetWorthPoint = {
@@ -61,6 +64,7 @@ export type Transaction = {
   category: string;
   account: string;
   date: string;
+  isoDate?: string;
   amount: number;
   pending?: boolean;
   paymentChannel?: string | null;
@@ -153,6 +157,7 @@ export type FinanceSnapshot = {
   metrics: Metric[];
   cashFlow: CashFlowPoint[];
   moneyFlow: MoneyFlow;
+  moneyFlowHistory: MoneyFlow[];
   netWorthHistory: NetWorthPoint[];
   cashForecast: CashForecastPoint[];
   investmentProjection: InvestmentProjectionPoint[];
