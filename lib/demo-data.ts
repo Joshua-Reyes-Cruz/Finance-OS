@@ -19,6 +19,16 @@ export const demoSnapshot: FinanceSnapshot = {
     { month: "Jun", income: 7790, spending: 5090 },
     { month: "Jul", income: 7860, spending: 5240 },
   ],
+  moneyFlow: {
+    periodLabel: "July 2026",
+    externalIncome: 7860,
+    actualSpending: 5240,
+    netRetained: 2620,
+    internalTransfers: 6110,
+    matchedTransferCount: 5,
+    reviewTransferCount: 1,
+    classificationCoverage: 98.7,
+  },
   netWorthHistory: [
     { date: "2025-08-01", label: "Aug", assets: 84500, liabilities: 5600, netWorth: 78900, source: "observed" },
     { date: "2025-09-01", label: "Sep", assets: 87250, liabilities: 5440, netWorth: 81810, source: "observed" },
