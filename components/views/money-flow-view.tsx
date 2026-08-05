@@ -15,6 +15,7 @@ import {
   SearchCheck,
   WalletCards,
 } from "lucide-react";
+import { useState } from "react";
 import { FinanceShell } from "@/components/finance-shell";
 import { Card } from "@/components/ui/card";
 import { useFinanceData } from "@/lib/use-finance-data";
@@ -32,12 +33,17 @@ const destinationColors = [
 
 export function MoneyFlowView() {
   const { data } = useFinanceData();
-  const flow = data.moneyFlow;
+  const history = data.moneyFlowHistory?.length ? data.moneyFlowHistory : [data.moneyFlow];
+  const [selectedMonth, setSelectedMonth] = useState(history[0]?.month);
+  const selectedIndex = Math.max(history.findIndex((period) => period.month === selectedMonth), 0);
+  const flow = history[selectedIndex] ?? data.moneyFlow;
+  const priorFlow = history[selectedIndex + 1];
   const income = flow?.externalIncome ?? 0;
   const spending = flow?.actualSpending ?? 0;
   const retained = flow?.netRetained ?? income - spending;
   const totalUses = Math.max(spending + Math.max(retained, 0), 1);
-  const categories = data.categories.filter((category) => category.amount > 0);
+  const categories = (flow.categories?.length ? flow.categories : data.categories)
+    .filter((category) => category.amount > 0);
   const topCategories = categories.slice(0, 6);
   const otherSpending = categories
     .slice(6)
@@ -64,6 +70,43 @@ export function MoneyFlowView() {
       title="Money Flow"
       description={`Every dollar in, every dollar out · ${flow?.periodLabel ?? "Current month"}`}
     >
+      <Card className="mb-4 p-4">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-[0.13em] text-[#6e7a89]">Historical ledger</p>
+            <h2 className="mt-1 text-lg font-semibold">Choose any synced month</h2>
+            <p className="mt-1 text-xs text-[#74808d]">Up to 24 months are shown when Plaid supplies that history.</p>
+          </div>
+          <select
+            className="h-10 rounded-lg border bg-white px-3 text-sm font-semibold text-[#10233f]"
+            value={flow.month}
+            onChange={(event) => setSelectedMonth(event.target.value)}
+            aria-label="Select money flow month"
+          >
+            {history.map((period) => <option key={period.month} value={period.month}>{period.periodLabel}</option>)}
+          </select>
+        </div>
+        <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-6">
+          {history.slice(0, 6).map((period) => (
+            <button
+              key={period.month}
+              onClick={() => setSelectedMonth(period.month)}
+              className={`rounded-xl border p-3 text-left transition ${period.month === flow.month ? "border-[#168467] bg-[#edf7f2]" : "hover:bg-[#f7f9f7]"}`}
+            >
+              <p className="text-xs font-semibold text-[#607080]">{period.periodLabel}</p>
+              <p className="mt-1 font-bold text-[#10233f]">{formatCurrency(period.netRetained)}</p>
+              <p className="mt-1 text-[11px] text-[#7b8792]">retained · {period.transactionCount} entries</p>
+            </button>
+          ))}
+        </div>
+        {priorFlow ? (
+          <div className="mt-3 flex flex-wrap gap-x-5 gap-y-1 border-t pt-3 text-xs text-[#607080]">
+            <MonthChange label="Income" current={flow.externalIncome} prior={priorFlow.externalIncome} />
+            <MonthChange label="Spending" current={flow.actualSpending} prior={priorFlow.actualSpending} />
+            <MonthChange label="Retained" current={flow.netRetained} prior={priorFlow.netRetained} />
+          </div>
+        ) : null}
+      </Card>
       <section className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
         <FlowMetric
           icon={ArrowDownRight}
@@ -272,6 +315,11 @@ export function MoneyFlowView() {
       </Card>
     </FinanceShell>
   );
+}
+
+function MonthChange({ label, current, prior }: { label: string; current: number; prior: number }) {
+  const change = prior === 0 ? null : ((current - prior) / Math.abs(prior)) * 100;
+  return <span><strong className="text-[#10233f]">{label}:</strong> {change == null ? "no prior baseline" : `${change >= 0 ? "+" : ""}${change.toFixed(1)}% vs prior month`}</span>;
 }
 
 function FlowMetric({ icon: Icon, label, value, detail, tone }: { icon: typeof Banknote; label: string; value: number; detail: string; tone: "income" | "spending" | "retained" | "transfer" }) {
