@@ -523,11 +523,16 @@ export class LocalFinanceService {
   }
 
   async createLinkToken() {
+    const historyDays = Math.min(
+      730,
+      Math.max(30, numberFrom(this.env.FINANCE_OS_TRANSACTION_HISTORY_DAYS, 730)),
+    );
     const response = await this.plaidPost("/link/token/create", {
       user: { client_user_id: "finance-os-local-user" },
       client_name: "Finance OS",
       products: ["transactions"],
-      additional_consented_products: ["investments"],
+      optional_products: ["investments"],
+      transactions: { days_requested: historyDays },
       country_codes: ["US"],
       language: "en",
     });
@@ -588,7 +593,18 @@ export class LocalFinanceService {
         createdAt,
       );
 
-    return this.syncInstitution(id);
+    const result = await this.syncInstitution(id);
+    // Plaid prepares initial transaction history asynchronously. Re-check in the
+    // background so a newly linked Item does not remain balance-only locally.
+    for (const delay of [15_000, 60_000]) {
+      const timer = setTimeout(() => {
+        void this.syncInstitution(id).catch((error) =>
+          console.error("[Finance OS] Historical transaction catch-up failed:", error?.message || error),
+        );
+      }, delay);
+      timer.unref?.();
+    }
+    return result;
   }
 
   syncAccounts(institutionId, accessToken) {
@@ -1182,7 +1198,7 @@ export class LocalFinanceService {
     });
   }
 
-  buildMoneyFlow(transactions, currentMonth, income, spending) {
+  buildMoneyFlow(transactions, currentMonth) {
     const periodRows = transactions.filter(
       (row) => !row.pending && row.date.slice(0, 7) === monthKey(currentMonth),
     );
@@ -1198,7 +1214,26 @@ export class LocalFinanceService {
       ? (classifiedRows / periodRows.length) * 100
       : 100;
 
+    const income = periodRows
+      .filter(isIncome)
+      .reduce((sum, row) => sum + numberFrom(row.amount), 0);
+    const spending = Math.abs(
+      periodRows.filter(isSpending).reduce((sum, row) => sum + numberFrom(row.amount), 0),
+    );
+    const categories = Array.from(
+      periodRows.filter(isSpending).reduce((groups, row) => {
+        const name = humanizeCategory(row.category_primary);
+        groups.set(name, (groups.get(name) ?? 0) + Math.abs(numberFrom(row.amount)));
+        return groups;
+      }, new Map()),
+      ([name, amount]) => ({
+        name,
+        amount: Math.round(amount * 100) / 100,
+        color: CATEGORY_COLORS[name] || CATEGORY_COLORS.Other,
+      }),
+    ).sort((a, b) => b.amount - a.amount);
     return {
+      month: monthKey(currentMonth),
       periodLabel: formatDate(currentMonth, { month: "long", year: "numeric" }),
       externalIncome: Math.round(income * 100) / 100,
       actualSpending: Math.round(spending * 100) / 100,
@@ -1207,6 +1242,8 @@ export class LocalFinanceService {
       matchedTransferCount: Math.floor(matchedRows.length / 2),
       reviewTransferCount: reviewRows.length,
       classificationCoverage: Math.round(classificationCoverage * 10) / 10,
+      transactionCount: periodRows.length,
+      categories,
     };
   }
 
@@ -1528,12 +1565,21 @@ export class LocalFinanceService {
     const netWorthInternal = this.buildNetWorthHistory(accounts, today);
     const prior = netWorthInternal.at(-2) ?? netWorthInternal.at(-1);
     const cashFlow = this.buildCashFlow(transactions, currentMonth);
-    const moneyFlow = this.buildMoneyFlow(
-      transactions,
-      currentMonth,
-      income,
-      spending,
+    const earliestMonth = transactions.length
+      ? startOfMonth(parseDate(transactions.at(-1).date))
+      : addMonths(currentMonth, -5);
+    const historyStart = earliestMonth < addMonths(currentMonth, -23)
+      ? addMonths(currentMonth, -23)
+      : earliestMonth;
+    const historyLength = Math.max(
+      1,
+      (currentMonth.getUTCFullYear() - historyStart.getUTCFullYear()) * 12 +
+        currentMonth.getUTCMonth() - historyStart.getUTCMonth() + 1,
     );
+    const moneyFlowHistory = Array.from({ length: historyLength }, (_, offset) =>
+      this.buildMoneyFlow(transactions, addMonths(historyStart, offset)),
+    ).reverse();
+    const moneyFlow = moneyFlowHistory[0];
     const categories = Array.from(
       current
         .filter(isSpending)
@@ -1613,6 +1659,7 @@ export class LocalFinanceService {
       ],
       cashFlow,
       moneyFlow,
+      moneyFlowHistory,
       netWorthHistory: netWorthInternal.map((point) => ({
         date: point.date,
         label: point.label,
@@ -1672,6 +1719,7 @@ export class LocalFinanceService {
         day: "numeric",
         year: "numeric",
       }),
+      isoDate: row.date,
       amount: numberFrom(row.amount),
       pending: Boolean(row.pending),
       paymentChannel: row.payment_channel ?? null,
@@ -1706,7 +1754,7 @@ export class LocalFinanceService {
         (pending === null || Boolean(row.pending) === pending)
       );
     });
-    return this.formatTransactions(rows.slice(0, 500));
+    return this.formatTransactions(rows.slice(0, 5000));
   }
 
   startAutomaticSync() {
