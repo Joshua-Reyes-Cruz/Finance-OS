@@ -3,6 +3,7 @@
 import { usePathname } from "next/navigation";
 import {
   BarChart3,
+  CalendarDays,
   CalendarClock,
   CreditCard,
   Landmark,
@@ -32,6 +33,7 @@ import {
 const navItems = [
   { href: "/", label: "Overview", icon: LayoutDashboard },
   { href: "/money-flow", label: "Money Flow", icon: Milestone },
+  { href: "/calendar", label: "Money Calendar", icon: CalendarDays },
   { href: "/accounts", label: "Accounts", icon: Landmark },
   { href: "/transactions", label: "Transactions", icon: ReceiptText },
   { href: "/spending", label: "Spending", icon: BarChart3 },
