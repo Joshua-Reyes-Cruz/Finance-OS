@@ -68,6 +68,16 @@ export type Transaction = {
   amount: number;
   pending?: boolean;
   paymentChannel?: string | null;
+  flowType?: "income" | "spending" | "transfer" | "other";
+};
+
+export type MonthlyPlanItem = {
+  id: string;
+  label: string;
+  category: string;
+  amount: number;
+  dueDay: number;
+  kind: "fixed" | "flexible" | "investing";
 };
 
 export type Account = {
