@@ -1723,6 +1723,13 @@ export class LocalFinanceService {
       amount: numberFrom(row.amount),
       pending: Boolean(row.pending),
       paymentChannel: row.payment_channel ?? null,
+      flowType: isTransfer(row)
+        ? "transfer"
+        : isIncome(row)
+          ? "income"
+          : isSpending(row)
+            ? "spending"
+            : "other",
     }));
   }
 
