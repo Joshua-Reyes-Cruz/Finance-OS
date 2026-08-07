@@ -82,6 +82,8 @@ export function SetupView() {
       title: "Initial sync verified",
       detail: status?.lastSync
         ? `Latest successful sync: ${status.lastSync}.`
+        : status?.liveDataReady
+          ? "Local account and transaction data is available. Open Transactions for institution-level diagnostics."
         : "Balances and transactions will verify after the first connection.",
       complete: Boolean(status?.liveDataReady),
       icon: RefreshCw,
@@ -102,9 +104,15 @@ export function SetupView() {
         added: number;
         modified: number;
         removed: number;
+        failedInstitutions: number;
+        attentionInstitutions: number;
+        failures: Array<{ institution: string; code: string }>;
       };
+      const attention = result.failedInstitutions + result.attentionInstitutions;
       setSyncMessage(
-        `Synced ${result.institutions} institution${result.institutions === 1 ? "" : "s"} · ${result.added} new · ${result.modified} updated.`,
+        attention
+          ? `Sync finished · ${result.added} new · ${attention} institution${attention === 1 ? "" : "s"} need attention${result.failures[0] ? ` · ${result.failures[0].institution}: ${result.failures[0].code}` : ""}. Open Transactions for the full pipeline report.`
+          : `Synced ${result.institutions} institution${result.institutions === 1 ? "" : "s"} · ${result.added} new · ${result.modified} updated.`,
       );
       await refetch();
     } catch {
@@ -117,7 +125,7 @@ export function SetupView() {
   return (
     <FinanceShell
       title="Local setup"
-      description="Sandbox and real accounts use separate encrypted local vaults."
+      description="Sandbox and real accounts use separate local vaults with independently encrypted Plaid tokens."
     >
       <Card className="overflow-hidden bg-[#10233f] p-6 text-white">
         <div className="grid gap-6 lg:grid-cols-[1.2fr_.8fr] lg:items-center">
@@ -225,7 +233,7 @@ export function SetupView() {
               variant="outline"
               size="sm"
               onClick={syncNow}
-              disabled={!status?.liveDataReady || syncing}
+              disabled={!status?.plaidConfigured || (status?.connectedInstitutions ?? 0) === 0 || syncing}
             >
               {syncing ? (
                 <LoaderCircle className="size-4 animate-spin" />
@@ -366,20 +374,22 @@ export function SetupView() {
                   <div>
                     <p className="font-semibold text-[#10233f]">{institution.institution}</p>
                     <p className="mt-0.5 text-xs text-[#74808d]">
-                      {institution.accountCount} account{institution.accountCount === 1 ? "" : "s"} · {institution.transactionCount.toLocaleString()} transactions
+                      {institution.accountCount} account{institution.accountCount === 1 ? "" : "s"} · {institution.transactionCount.toLocaleString()} transactions · {institution.source === "manual" ? "Manual CSV" : "Plaid"}
                     </p>
                   </div>
                   <div className="text-xs text-[#526171] sm:text-right">
                     <p className="font-semibold">{institution.calendarSpanDays ? `${institution.calendarSpanDays.toLocaleString()}-day span` : "No transactions yet"}</p>
-                    <p className="mt-0.5 text-[#7b8792]">{institution.oldestTransactionDate ? `${formatCoverageDate(institution.oldestTransactionDate)} – ${formatCoverageDate(institution.newestTransactionDate)}` : "Run Sync now after Plaid finishes preparing history"}</p>
+                    <p className="mt-0.5 text-[#7b8792]">{institution.oldestTransactionDate ? `${formatCoverageDate(institution.oldestTransactionDate)} – ${formatCoverageDate(institution.newestTransactionDate)}` : institution.source === "manual" ? "Import a statement from Transactions" : "Open Transactions to inspect the Plaid pipeline"}</p>
                   </div>
                   <span className={cn(
                     "w-fit rounded-full px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide sm:justify-self-end",
-                    institution.requestedHistoryDays === 730
+                    institution.source === "manual" || institution.requestedHistoryDays === 730
                       ? "bg-[#edf4ee] text-[#168467]"
                       : "bg-[#fff4df] text-[#9a6225]",
                   )}>
-                    {institution.requestedHistoryDays
+                    {institution.source === "manual"
+                      ? "Manual CSV source"
+                      : institution.requestedHistoryDays
                       ? `${institution.requestedHistoryDays} days requested`
                       : "Request not recorded"}
                   </span>
@@ -390,7 +400,7 @@ export function SetupView() {
         ) : null}
 
         <div className="border-t border-[#e7d2ad] bg-[#fff9ed] px-5 py-4 text-xs leading-5 text-[#806b53]">
-          Existing Plaid connections cannot have their original history window increased in place. If an older connection shows a short span, reconnect that institution through Plaid Link to make a fresh 730-day request. Finance OS never removes a connection automatically.
+          Existing Plaid connections cannot have their original history window increased in place. If an older connection shows a short span, reconnect it through Plaid Link for a fresh 730-day request. For unsupported institutions or investment activity, add a manual CSV institution from Accounts. Finance OS never removes a connection automatically.
         </div>
       </Card>
 

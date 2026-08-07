@@ -15,7 +15,7 @@
     "local:start": "npm run dev",
     "local:verify": "node scripts/local-verify.mjs",
     "local:stop": "node scripts/local-stop.mjs",
-    "test": "npm run build && node --test tests/rendered-html.test.mjs tests/local-api.test.mjs",
+    "test": "npm run build && node --experimental-strip-types --test tests/rendered-html.test.mjs tests/local-api.test.mjs tests/csv-import.test.ts",
     "validate:artifact": "bash scripts/validate-artifact.sh",
     "lint": "bash scripts/sites-env.sh -- eslint . --ignore-pattern dist --ignore-pattern .next",
     "db:generate": "bash scripts/sites-env.sh -- drizzle-kit generate"

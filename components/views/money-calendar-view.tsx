@@ -202,7 +202,7 @@ export function MoneyCalendarView() {
                 </span>
               </div>
             ) : (
-              <span className="text-[#6f7c89]">Loading daily amounts from the encrypted local database…</span>
+              <span className="text-[#6f7c89]">Loading daily amounts from the local database…</span>
             )}
           </div>
         ) : null}

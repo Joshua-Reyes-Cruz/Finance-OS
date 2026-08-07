@@ -7,6 +7,7 @@ import type {
   FinanceSnapshot,
   SetupStatus,
   Transaction,
+  TransactionDiagnostics,
 } from "./types";
 
 export const financeApiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? "";
@@ -56,8 +57,57 @@ export function useTransactionsData() {
   return useQuery({
     queryKey: ["finance-transactions"],
     queryFn: getTransactions,
-    placeholderData: demoSnapshot.transactions,
+    placeholderData: financeApiEnabled ? [] : demoSnapshot.transactions,
     staleTime: 60_000,
+    retry: 1,
+    refetchOnWindowFocus: false,
+  });
+}
+
+async function getTransactionDiagnostics(): Promise<TransactionDiagnostics> {
+  if (!financeApiEnabled) {
+    return {
+      storedTransactions: demoSnapshot.transactions.length,
+      postedTransactions: demoSnapshot.transactions.filter((item) => !item.pending).length,
+      pendingTransactions: demoSnapshot.transactions.filter((item) => item.pending).length,
+      oldestDate: "2026-07-08",
+      newestDate: "2026-07-26",
+      institutions: [
+        {
+          id: "demo-institution",
+          institution: "Demo connected accounts",
+          source: "plaid",
+          state: "ready",
+          accountCount: demoSnapshot.accounts.length,
+          transactionCount: demoSnapshot.transactions.length,
+          oldestDate: "2026-07-08",
+          newestDate: "2026-07-26",
+          lastAttempt: null,
+          lastSuccessfulUpdate: null,
+          lastSyncedAt: null,
+          lastSyncStatus: "succeeded",
+          cursorPresent: true,
+          errorCode: null,
+          error: null,
+          recommendedAction: "Transactions are stored locally and available to the table.",
+        },
+      ],
+    };
+  }
+  const response = await fetch(`${financeApiBase}/api/transactions/diagnostics`, {
+    headers: { Accept: "application/json" },
+  });
+  if (!response.ok) {
+    throw new Error("Transaction diagnostics are temporarily unavailable.");
+  }
+  return response.json() as Promise<TransactionDiagnostics>;
+}
+
+export function useTransactionDiagnostics() {
+  return useQuery({
+    queryKey: ["finance-transaction-diagnostics"],
+    queryFn: getTransactionDiagnostics,
+    staleTime: 15_000,
     retry: 1,
     refetchOnWindowFocus: false,
   });
@@ -269,6 +319,7 @@ async function getSetupStatus(): Promise<SetupStatus> {
       connectedInstitutions: 0,
       connectedAccounts: 0,
       successfulSyncs: 0,
+      partialSyncs: 0,
       failedSyncs: 0,
       lastSync: null,
       liveDataReady: false,
