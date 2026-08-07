@@ -2,7 +2,12 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { demoSnapshot } from "./demo-data";
-import type { FinanceSnapshot, SetupStatus } from "./types";
+import type {
+  CalendarMonthData,
+  FinanceSnapshot,
+  SetupStatus,
+  Transaction,
+} from "./types";
 
 export const financeApiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? "";
 export const financeApiEnabled =
@@ -56,6 +61,181 @@ export function useTransactionsData() {
     retry: 1,
     refetchOnWindowFocus: false,
   });
+}
+
+async function getCalendarMonth(month: string): Promise<CalendarMonthData> {
+  if (!financeApiEnabled) return buildDemoCalendarMonth(month);
+  const response = await fetch(
+    `${financeApiBase}/api/calendar?month=${encodeURIComponent(month)}`,
+    { headers: { Accept: "application/json" } },
+  );
+  if (!response.ok) {
+    throw new Error("The daily ledger could not be loaded from local storage.");
+  }
+  return response.json() as Promise<CalendarMonthData>;
+}
+
+export function useCalendarMonthData(month: string, enabled = true) {
+  return useQuery({
+    queryKey: ["finance-calendar-month", month],
+    queryFn: () => getCalendarMonth(month),
+    enabled,
+    staleTime: 60_000,
+    retry: 1,
+    refetchOnWindowFocus: false,
+  });
+}
+
+function buildDemoCalendarMonth(month: string): CalendarMonthData {
+  const flow =
+    demoSnapshot.moneyFlowHistory.find((period) => period.month === month) ??
+    demoSnapshot.moneyFlow;
+  const transactions: Transaction[] = [];
+  const monthDays = daysInMonth(month);
+  const inferredActiveDays = Math.max(
+    1,
+    Math.min(Math.round(flow.transactionCount * 0.55), 24),
+  );
+  const activeDays = Math.max(
+    Math.min(flow.activeSpendDays ?? inferredActiveDays, monthDays),
+    1,
+  );
+  const incomeSources = flow.incomeSources?.length
+    ? flow.incomeSources
+    : flow.externalIncome > 0
+      ? [{
+          name: "Detected income",
+          amount: flow.externalIncome,
+          transactionCount: 2,
+          color: "#3f8587",
+        }]
+      : [];
+  let sequence = 0;
+
+  const addTransaction = (
+    merchant: string,
+    category: string,
+    amount: number,
+    flowType: NonNullable<Transaction["flowType"]>,
+    account: string,
+  ) => {
+    const day = 1 + (sequence % activeDays);
+    const isoDate = `${month}-${String(day).padStart(2, "0")}`;
+    transactions.push({
+      id: `demo-${month}-${sequence}`,
+      merchant,
+      category,
+      account,
+      date: new Intl.DateTimeFormat("en-US", {
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+        timeZone: "UTC",
+      }).format(new Date(`${isoDate}T00:00:00.000Z`)),
+      isoDate,
+      amount,
+      pending: false,
+      paymentChannel: flowType === "income" || flowType === "transfer" ? "ach" : "online",
+      flowType,
+    });
+    sequence += 1;
+  };
+
+  for (const source of incomeSources) {
+    const count = Math.max(source.transactionCount, 1);
+    let allocated = 0;
+    for (let index = 0; index < count; index += 1) {
+      const amount = index === count - 1
+        ? Math.round((source.amount - allocated) * 100) / 100
+        : Math.round((source.amount / count) * 100) / 100;
+      allocated += amount;
+      addTransaction(source.name, "Income", amount, "income", "Demo Checking •• 8821");
+    }
+  }
+
+  if (flow.internalTransfers > 0) {
+    addTransaction("Transfer to brokerage", "Transfer", -flow.internalTransfers, "transfer", "Demo Checking •• 8821");
+    addTransaction("Transfer from checking", "Transfer", flow.internalTransfers, "transfer", "Demo Brokerage •• 4102");
+  }
+
+  const spendingEntryTarget = Math.max(
+    flow.transactionCount - transactions.length,
+    flow.categories.length,
+  );
+  const categoryCounts = flow.categories.map((category) =>
+    Math.max(1, Math.floor((category.amount / Math.max(flow.actualSpending, 1)) * spendingEntryTarget)),
+  );
+  while (categoryCounts.reduce((sum, count) => sum + count, 0) < spendingEntryTarget) {
+    const index = categoryCounts.indexOf(Math.min(...categoryCounts));
+    categoryCounts[index] += 1;
+  }
+  while (categoryCounts.reduce((sum, count) => sum + count, 0) > spendingEntryTarget) {
+    const index = categoryCounts.findIndex((count) => count > 1);
+    if (index < 0) break;
+    categoryCounts[index] -= 1;
+  }
+  flow.categories.forEach((category, categoryIndex) => {
+    const count = categoryCounts[categoryIndex];
+    let allocated = 0;
+    for (let index = 0; index < count; index += 1) {
+      const amount = index === count - 1
+        ? Math.round((category.amount - allocated) * 100) / 100
+        : Math.round((category.amount / count) * 100) / 100;
+      allocated += amount;
+      addTransaction(
+        `${category.name} activity`,
+        category.name,
+        -amount,
+        "spending",
+        "Demo Card •• 5678",
+      );
+    }
+  });
+
+  const dayMap = new Map<string, CalendarMonthData["days"][number]>();
+  for (const transaction of transactions) {
+    const date = transaction.isoDate as string;
+    const day = dayMap.get(date) ?? {
+      date,
+      income: 0,
+      spending: 0,
+      internalTransfers: 0,
+      transactionCount: 0,
+      pendingCount: 0,
+      transferCount: 0,
+    };
+    day.transactionCount += 1;
+    if (transaction.flowType === "income") day.income += transaction.amount;
+    if (transaction.flowType === "spending") day.spending += Math.abs(transaction.amount);
+    if (transaction.flowType === "transfer") {
+      day.transferCount += 1;
+      day.internalTransfers += Math.abs(transaction.amount) / 2;
+    }
+    dayMap.set(date, day);
+  }
+
+  const spendingDays = Array.from(dayMap.values()).filter((day) => day.spending > 0);
+  return {
+    ...flow,
+    activeSpendDays: spendingDays.length,
+    averageDailySpend: spendingDays.length
+      ? flow.actualSpending / spendingDays.length
+      : 0,
+    largestSpendDay: spendingDays.length
+      ? Math.max(...spendingDays.map((day) => day.spending))
+      : 0,
+    incomeSources,
+    activeTransactionDays: dayMap.size,
+    days: Array.from(dayMap.values()).sort((a, b) => a.date.localeCompare(b.date)),
+    transactions: transactions.sort((a, b) =>
+      String(b.isoDate).localeCompare(String(a.isoDate)),
+    ),
+  };
+}
+
+function daysInMonth(month: string) {
+  const [year, value] = month.split("-").map(Number);
+  return new Date(Date.UTC(year, value, 0)).getUTCDate();
 }
 
 async function getSetupStatus(): Promise<SetupStatus> {

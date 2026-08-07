@@ -20,7 +20,7 @@ import { FinanceShell } from "@/components/finance-shell";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { useFinanceData, useTransactionsData } from "@/lib/use-finance-data";
+import { useCalendarMonthData, useFinanceData } from "@/lib/use-finance-data";
 import type { MonthlyPlanItem, MoneyFlow, Transaction } from "@/lib/types";
 import { cn, formatCurrency, formatSignedCurrency } from "@/lib/utils";
 
@@ -29,7 +29,6 @@ const planStorageKey = "finance-os-monthly-plans-v1";
 
 export function MoneyCalendarView() {
   const { data } = useFinanceData();
-  const { data: transactions } = useTransactionsData();
   const history = useMemo(
     () => data.moneyFlowHistory?.length ? data.moneyFlowHistory : [data.moneyFlow],
     [data.moneyFlow, data.moneyFlowHistory],
@@ -39,9 +38,6 @@ export function MoneyCalendarView() {
   const [selectedMonthOverride, setSelectedMonthOverride] = useState<string | null>(null);
   const selectedMonth = selectedMonthOverride ?? latestActualMonth;
   const [selectedDateOverride, setSelectedDateOverride] = useState<string | null>(null);
-  const selectedDate = selectedDateOverride?.startsWith(`${selectedMonth}-`)
-    ? selectedDateOverride
-    : `${selectedMonth}-01`;
   const [storedPlans, setStoredPlans] = useState<Record<string, MonthlyPlanItem[]>>(() => {
     if (typeof window === "undefined") return {};
     try {
@@ -52,19 +48,24 @@ export function MoneyCalendarView() {
     }
   });
   const [saved, setSaved] = useState(false);
-
+  const historicalFlow = history.find((period) => period.month === selectedMonth);
+  const isFuture = selectedMonth > latestActualMonth;
+  const calendarQuery = useCalendarMonthData(selectedMonth, !isFuture);
+  const calendarData = calendarQuery.data;
+  const selectedFlow = calendarData ?? historicalFlow;
   const transactionsByDate = useMemo(() => {
     const grouped = new Map<string, Transaction[]>();
-    for (const transaction of transactions) {
-      const key = transactionIsoDate(transaction);
+    for (const transaction of calendarData?.transactions ?? []) {
+      const key = transaction.isoDate;
       if (!key) continue;
       grouped.set(key, [...(grouped.get(key) ?? []), transaction]);
     }
     return grouped;
-  }, [transactions]);
-
-  const selectedFlow = history.find((period) => period.month === selectedMonth);
-  const isFuture = selectedMonth > latestActualMonth;
+  }, [calendarData?.transactions]);
+  const activityByDate = useMemo(
+    () => new Map((calendarData?.days ?? []).map((day) => [day.date, day])),
+    [calendarData?.days],
+  );
   const suggestedPlan = useMemo(
     () => buildSuggestedPlan(history, data.subscriptions, data.profile.monthlyInvestmentContribution),
     [data.profile.monthlyInvestmentContribution, data.subscriptions, history],
@@ -79,21 +80,22 @@ export function MoneyCalendarView() {
   );
   const projectedRemainder = expectedIncome - plannedSpending - plannedInvesting;
   const cells = calendarCells(selectedMonth);
+  const firstActiveDate = calendarData?.days[0]?.date ?? `${selectedMonth}-01`;
+  const selectedDate = selectedDateOverride?.startsWith(`${selectedMonth}-`)
+    ? selectedDateOverride
+    : firstActiveDate;
   const selectedDayRows = transactionsByDate.get(selectedDate) ?? [];
   const selectedDayPlan = isFuture
     ? planItems.filter((item) => item.dueDay === Number(selectedDate.slice(-2)))
     : [];
 
-  const monthRows = useMemo(
-    () => history.map((period) => buildMonthRow(period, transactionsByDate)),
-    [history, transactionsByDate],
-  );
+  const monthRows = useMemo(() => history.map(buildMonthRow), [history]);
 
   function moveMonth(offset: number) {
     const next = addMonths(selectedMonth, offset);
     if (next < earliestActualMonth || next > addMonths(latestActualMonth, 12)) return;
     setSelectedMonthOverride(next);
-    setSelectedDateOverride(`${next}-01`);
+    setSelectedDateOverride(null);
     setSaved(false);
   }
 
@@ -146,7 +148,7 @@ export function MoneyCalendarView() {
               value={selectedMonth}
               onChange={(event) => {
                 setSelectedMonthOverride(event.target.value);
-                setSelectedDateOverride(`${event.target.value}-01`);
+                setSelectedDateOverride(null);
               }}
               aria-label="Select calendar month"
             >
@@ -178,6 +180,33 @@ export function MoneyCalendarView() {
           )}
         </div>
 
+        {!isFuture ? (
+          <div className="border-b bg-[#fbfcfa] px-5 py-3 text-xs">
+            {calendarQuery.isError ? (
+              <div className="flex flex-wrap items-center justify-between gap-3 text-[#9f3f49]" role="alert">
+                <span>
+                  Daily ledger failed to load. Monthly totals are still available, but calendar cells are intentionally not guessed.
+                </span>
+                <Button variant="outline" size="sm" onClick={() => calendarQuery.refetch()}>
+                  Retry daily ledger
+                </Button>
+              </div>
+            ) : calendarData ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[#526171]">
+                <span>
+                  <strong className="text-[#10233f]">Daily ledger loaded:</strong>{" "}
+                  {calendarData.transactions.length} stored entries across {calendarData.activeTransactionDays} active days.
+                </span>
+                <span className="font-semibold text-[#168467]">
+                  Same SQLite rows as the monthly totals
+                </span>
+              </div>
+            ) : (
+              <span className="text-[#6f7c89]">Loading daily amounts from the encrypted local database…</span>
+            )}
+          </div>
+        ) : null}
+
         <div className="grid min-w-0 xl:grid-cols-[minmax(0,1fr)_350px]">
           <div className="min-w-0 overflow-x-auto p-4 lg:p-5">
             <div className="min-w-[650px]">
@@ -187,11 +216,10 @@ export function MoneyCalendarView() {
               <div className="mt-2 grid grid-cols-7 overflow-hidden rounded-xl border bg-[#e8ece9] gap-px">
                 {cells.map((date) => {
                   const inMonth = date.slice(0, 7) === selectedMonth;
-                  const rows = transactionsByDate.get(date) ?? [];
-                  const posted = rows.filter((row) => !row.pending);
-                  const spent = sum(posted.filter((row) => flowType(row) === "spending").map((row) => Math.abs(row.amount)));
-                  const income = sum(posted.filter((row) => flowType(row) === "income").map((row) => Math.abs(row.amount)));
-                  const movements = posted.filter((row) => flowType(row) === "transfer").length;
+                  const activity = activityByDate.get(date);
+                  const spent = activity?.spending ?? 0;
+                  const income = activity?.income ?? 0;
+                  const movements = activity?.transferCount ?? 0;
                   const planned = isFuture && inMonth ? planItems.filter((item) => item.dueDay === Number(date.slice(-2))) : [];
                   const active = selectedDate === date;
                   return (
@@ -208,7 +236,7 @@ export function MoneyCalendarView() {
                     >
                       <div className="flex items-center justify-between">
                         <span className={cn("grid size-6 place-items-center rounded-full text-xs font-semibold", active && "bg-[#168467] text-white")}>{Number(date.slice(-2))}</span>
-                        {rows.some((row) => row.pending) ? <span className="size-1.5 rounded-full bg-[#d8893b]" title="Pending activity" /> : null}
+                        {(activity?.pendingCount ?? 0) > 0 ? <span className="size-1.5 rounded-full bg-[#d8893b]" title="Pending activity" /> : null}
                       </div>
                       {inMonth ? (
                         <div className="mt-2 space-y-1">
@@ -218,7 +246,7 @@ export function MoneyCalendarView() {
                           {planned.slice(0, 2).map((item) => (
                             <p key={item.id} className="truncate rounded bg-[#eef1f6] px-1.5 py-1 text-[10px] font-semibold text-[#40566d]">{item.label} · {formatCurrency(item.amount)}</p>
                           ))}
-                          {rows.length > 0 ? <p className="pt-1 text-[10px] font-medium text-[#7d8893]">{rows.length} transaction{rows.length === 1 ? "" : "s"}</p> : null}
+                          {(activity?.transactionCount ?? 0) > 0 ? <p className="pt-1 text-[10px] font-medium text-[#7d8893]">{activity?.transactionCount} transaction{activity?.transactionCount === 1 ? "" : "s"}</p> : null}
                         </div>
                       ) : null}
                     </button>
@@ -275,7 +303,7 @@ export function MoneyCalendarView() {
             </thead>
             <tbody className="divide-y">
               {monthRows.map((row) => (
-                <tr key={row.month} className="cursor-pointer transition hover:bg-[#f7f9f7]" onClick={() => { setSelectedMonthOverride(row.month); setSelectedDateOverride(`${row.month}-01`); }}>
+                <tr key={row.month} className="cursor-pointer transition hover:bg-[#f7f9f7]" onClick={() => { setSelectedMonthOverride(row.month); setSelectedDateOverride(null); }}>
                   <td className="px-5 py-4 font-semibold text-[#10233f]">{row.label}</td>
                   <td className="px-5 py-4 text-right font-semibold text-[#168467]">{formatCurrency(row.income)}</td>
                   <td className="px-5 py-4 text-right text-[#526171]">{formatCurrency(row.spending)}</td>
@@ -417,13 +445,6 @@ function flowType(transaction: Transaction) {
   return transaction.amount < 0 ? "spending" : "other";
 }
 
-function transactionIsoDate(transaction: Transaction) {
-  if (transaction.isoDate) return transaction.isoDate;
-  const parsed = new Date(transaction.date);
-  if (Number.isNaN(parsed.getTime())) return null;
-  return `${parsed.getUTCFullYear()}-${String(parsed.getUTCMonth() + 1).padStart(2, "0")}-${String(parsed.getUTCDate()).padStart(2, "0")}`;
-}
-
 function buildSuggestedPlan(history: MoneyFlow[], subscriptions: { amount: number; cadence: string }[], investment: number): MonthlyPlanItem[] {
   const periods = history.slice(0, 3);
   const categoryAverage = (names: string[]) => average(periods.map((period) => sum((period.categories ?? []).filter((category) => names.some((name) => category.name.toLowerCase().includes(name))).map((category) => category.amount))));
@@ -447,20 +468,19 @@ function planItem(id: string, label: string, category: string, amount: number, d
   return { id, label, category, amount: Math.round(amount * 100) / 100, dueDay, kind };
 }
 
-function buildMonthRow(period: MoneyFlow, transactionsByDate: Map<string, Transaction[]>) {
-  const days = Array.from(transactionsByDate.entries()).filter(([date]) => date.startsWith(period.month));
-  const dailySpending = days.map(([, rows]) => sum(rows.filter((row) => !row.pending && flowType(row) === "spending").map((row) => Math.abs(row.amount))));
-  const transactionCount = days.reduce((count, [, rows]) => count + rows.length, 0) || period.transactionCount;
-  const activeDays = dailySpending.filter((value) => value > 0);
+function buildMonthRow(period: MoneyFlow) {
+  const activeSpendDays = period.activeSpendDays ?? Math.max(daysInMonth(period.month), 1);
   return {
     month: period.month,
     label: period.periodLabel,
     income: period.externalIncome,
     spending: period.actualSpending,
     retained: period.netRetained,
-    transactionCount,
-    averageDailySpend: activeDays.length ? sum(activeDays) / activeDays.length : period.actualSpending / Math.max(daysInMonth(period.month), 1),
-    largestSpendDay: activeDays.length ? Math.max(...activeDays) : 0,
+    transactionCount: period.transactionCount,
+    averageDailySpend:
+      period.averageDailySpend ?? period.actualSpending / activeSpendDays,
+    largestSpendDay:
+      period.largestSpendDay ?? Math.max(...period.categories.map((category) => category.amount), 0),
   };
 }
 

@@ -28,6 +28,15 @@ const CATEGORY_COLORS = {
   Other: "#87939f",
 };
 
+const INCOME_COLORS = [
+  "#3f8587",
+  "#57a0a1",
+  "#78b8b7",
+  "#2d6f9f",
+  "#6f8fa6",
+  "#8aa7b5",
+];
+
 const PLAID_HOSTS = {
   sandbox: "https://sandbox.plaid.com",
   development: "https://development.plaid.com",
@@ -1426,6 +1435,34 @@ export class LocalFinanceService {
     const spending = Math.abs(
       periodRows.filter(isSpending).reduce((sum, row) => sum + numberFrom(row.amount), 0),
     );
+    const incomeSourceRows = Array.from(
+      periodRows.filter(isIncome).reduce((groups, row) => {
+        const name = String(row.merchant_name || row.name || "Detected income").trim();
+        const current = groups.get(name) ?? { amount: 0, transactionCount: 0 };
+        current.amount += numberFrom(row.amount);
+        current.transactionCount += 1;
+        groups.set(name, current);
+        return groups;
+      }, new Map()),
+      ([name, value]) => ({ name, ...value }),
+    ).sort((a, b) => b.amount - a.amount);
+    const primaryIncomeSources = incomeSourceRows.slice(0, 5);
+    const otherIncomeSources = incomeSourceRows.slice(5);
+    if (otherIncomeSources.length) {
+      primaryIncomeSources.push({
+        name: "Other income",
+        amount: otherIncomeSources.reduce((sum, source) => sum + source.amount, 0),
+        transactionCount: otherIncomeSources.reduce(
+          (sum, source) => sum + source.transactionCount,
+          0,
+        ),
+      });
+    }
+    const incomeSources = primaryIncomeSources.map((source, index) => ({
+      ...source,
+      amount: Math.round(source.amount * 100) / 100,
+      color: INCOME_COLORS[index % INCOME_COLORS.length],
+    }));
     const categories = Array.from(
       periodRows.filter(isSpending).reduce((groups, row) => {
         const name = humanizeCategory(row.category_primary);
@@ -1438,6 +1475,16 @@ export class LocalFinanceService {
         color: CATEGORY_COLORS[name] || CATEGORY_COLORS.Other,
       }),
     ).sort((a, b) => b.amount - a.amount);
+    const spendingByDate = Array.from(
+      periodRows.filter(isSpending).reduce((groups, row) => {
+        groups.set(
+          row.date,
+          (groups.get(row.date) ?? 0) + Math.abs(numberFrom(row.amount)),
+        );
+        return groups;
+      }, new Map()).values(),
+    ).filter((amount) => amount > 0);
+    const activeSpendDays = spendingByDate.length;
     return {
       month: monthKey(currentMonth),
       periodLabel: formatDate(currentMonth, { month: "long", year: "numeric" }),
@@ -1449,6 +1496,14 @@ export class LocalFinanceService {
       reviewTransferCount: reviewRows.length,
       classificationCoverage: Math.round(classificationCoverage * 10) / 10,
       transactionCount: periodRows.length,
+      activeSpendDays,
+      averageDailySpend: activeSpendDays
+        ? Math.round((spending / activeSpendDays) * 100) / 100
+        : 0,
+      largestSpendDay: spendingByDate.length
+        ? Math.round(Math.max(...spendingByDate) * 100) / 100
+        : 0,
+      incomeSources,
       categories,
     };
   }
@@ -1937,6 +1992,61 @@ export class LocalFinanceService {
     }));
   }
 
+  getCalendarMonth(requestedMonth) {
+    const month = String(
+      requestedMonth || monthKey(startOfMonth(this.now())),
+    );
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+      throw new FinanceApiError(400, "Calendar month must use YYYY-MM format.");
+    }
+
+    const transactions = this.reconcileTransfers(this.getTransactionRows());
+    const periodRows = transactions.filter((row) => row.date.slice(0, 7) === month);
+    const flow = this.buildMoneyFlow(transactions, parseDate(`${month}-01`));
+    const days = Array.from(
+      periodRows.reduce((groups, row) => {
+        const current = groups.get(row.date) ?? {
+          date: row.date,
+          income: 0,
+          spending: 0,
+          internalTransfers: 0,
+          transactionCount: 0,
+          pendingCount: 0,
+          transferCount: 0,
+        };
+        current.transactionCount += 1;
+        if (row.pending) {
+          current.pendingCount += 1;
+        } else if (isIncome(row)) {
+          current.income += numberFrom(row.amount);
+        } else if (isSpending(row)) {
+          current.spending += Math.abs(numberFrom(row.amount));
+        }
+        if (!row.pending && isTransfer(row)) {
+          current.transferCount += 1;
+          if (row.reconciled_transfer) {
+            current.internalTransfers += Math.abs(numberFrom(row.amount)) / 2;
+          }
+        }
+        groups.set(row.date, current);
+        return groups;
+      }, new Map()).values(),
+      (day) => ({
+        ...day,
+        income: Math.round(day.income * 100) / 100,
+        spending: Math.round(day.spending * 100) / 100,
+        internalTransfers: Math.round(day.internalTransfers * 100) / 100,
+      }),
+    ).sort((a, b) => a.date.localeCompare(b.date));
+
+    return {
+      ...flow,
+      activeTransactionDays: days.length,
+      days,
+      transactions: this.formatTransactions(periodRows),
+    };
+  }
+
   searchTransactions(url) {
     const search = String(url.searchParams.get("search") || "").toLowerCase();
     const category = String(url.searchParams.get("category") || "").toLowerCase();
@@ -1949,7 +2059,7 @@ export class LocalFinanceService {
       ? booleanFrom(url.searchParams.get("pending"))
       : null;
 
-    const rows = this.getTransactionRows().filter((row) => {
+    const rows = this.reconcileTransfers(this.getTransactionRows()).filter((row) => {
       const merchant = `${row.merchant_name || ""} ${row.name || ""} ${row.category_primary || ""}`.toLowerCase();
       const accountName = `${row.institution_name} ${row.account_name}`.toLowerCase();
       const amount = Math.abs(numberFrom(row.amount));
@@ -2101,6 +2211,13 @@ async function routeRequest(service, request, response) {
   }
   if (method === "GET" && url.pathname === "/api/transactions") {
     return jsonResponse(response, 200, service.searchTransactions(url));
+  }
+  if (method === "GET" && url.pathname === "/api/calendar") {
+    return jsonResponse(
+      response,
+      200,
+      service.getCalendarMonth(url.searchParams.get("month")),
+    );
   }
   if (method === "GET" && url.pathname === "/api/spending") {
     const snapshot = service.getSnapshot();

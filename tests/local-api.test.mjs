@@ -213,6 +213,7 @@ test("Plaid exchange, sync, encryption, and dashboard calculations work together
     const result = await service.exchangePublicToken("public-sandbox-123");
     const status = service.getSetupStatus();
     const snapshot = service.getSnapshot();
+    const calendar = service.getCalendarMonth("2026-07");
     const stored = service.db
       .prepare("SELECT encrypted_access_token FROM institutions")
       .get();
@@ -257,6 +258,13 @@ test("Plaid exchange, sync, encryption, and dashboard calculations work together
     assert.equal(snapshot.moneyFlow.actualSpending, 20);
     assert.equal(snapshot.moneyFlow.netRetained, 2980);
     assert.equal(snapshot.moneyFlow.month, "2026-07");
+    assert.deepEqual(snapshot.moneyFlow.incomeSources.map((source) => source.name), [
+      "Example Payroll",
+    ]);
+    assert.equal(snapshot.moneyFlow.incomeSources[0].amount, 3000);
+    assert.equal(snapshot.moneyFlow.activeSpendDays, 1);
+    assert.equal(snapshot.moneyFlow.averageDailySpend, 20);
+    assert.equal(snapshot.moneyFlow.largestSpendDay, 20);
     assert.equal(snapshot.moneyFlowHistory.length, 25);
     assert.equal(snapshot.moneyFlowHistory.at(-1).month, "2024-07");
     assert.equal(snapshot.transactions[0].isoDate, "2026-07-27");
@@ -269,6 +277,14 @@ test("Plaid exchange, sync, encryption, and dashboard calculations work together
     assert.equal(status.dataCoverage.newestTransactionDate, "2026-07-27");
     assert.equal(status.dataCoverage.institutions[0].requestedHistoryDays, 730);
     assert.equal(status.dataCoverage.institutions[0].transactionCount, 3);
+    assert.equal(calendar.month, "2026-07");
+    assert.equal(calendar.externalIncome, snapshot.moneyFlow.externalIncome);
+    assert.equal(calendar.actualSpending, snapshot.moneyFlow.actualSpending);
+    assert.equal(calendar.transactions.length, 2);
+    assert.equal(calendar.activeTransactionDays, 2);
+    assert.equal(calendar.days.find((day) => day.date === "2026-07-26").income, 3000);
+    assert.equal(calendar.days.find((day) => day.date === "2026-07-27").spending, 20);
+    assert.throws(() => service.getCalendarMonth("July 2026"), /YYYY-MM/);
     assert.ok(requests.some((request) => request.path === "/transactions/sync"));
   } finally {
     service.close();

@@ -163,9 +163,11 @@ at the configured daily synchronization time.
 
 - **Overview:** net worth, cash, investments, card debt, income, spending,
   net-worth growth, cash flow, forecast, categories, and recent transactions
-- **Money Flow:** every dollar in and out by month, with internal transfers
-  reconciled separately from spending
-- **Money Calendar:** daily transaction activity, complete month comparisons,
+- **Money Flow:** a weighted Sankey from detected income sources through the
+  monthly pool into actual spending categories and retained cash, with internal
+  transfers reconciled separately from spending
+- **Money Calendar:** backend-calculated daily transaction activity from the
+  same reconciled SQLite rows as the monthly totals, complete month comparisons,
   and editable plans for future months
 - **Accounts:** every institution and account with balances and sync times
 - **Transactions:** searchable, filterable activity across connected accounts
@@ -204,6 +206,9 @@ cloud-synced or public folders without an intentional encrypted backup plan.
   oldest and newest locally stored transaction dates.
 - Income is counted only when a positive transaction has income or payroll
   evidence. Transfers are excluded from income and spending.
+- Plaid bank transactions show net paycheck deposits, not gross pay. Payroll
+  taxes, benefits, and withholding require a future paystub or payroll source;
+  Finance OS does not estimate or invent those deductions.
 - Recurring charges and holdings depend on what the selected Plaid Item and
   products make available.
 - Cash forecasts are transparent baselines, not guarantees.

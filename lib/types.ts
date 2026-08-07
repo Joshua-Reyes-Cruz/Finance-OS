@@ -23,7 +23,18 @@ export type MoneyFlow = {
   reviewTransferCount: number;
   classificationCoverage: number;
   transactionCount: number;
+  activeSpendDays?: number;
+  averageDailySpend?: number;
+  largestSpendDay?: number;
+  incomeSources?: MoneyFlowSource[];
   categories: SpendingCategory[];
+};
+
+export type MoneyFlowSource = {
+  name: string;
+  amount: number;
+  transactionCount: number;
+  color: string;
 };
 
 export type NetWorthPoint = {
@@ -69,6 +80,22 @@ export type Transaction = {
   pending?: boolean;
   paymentChannel?: string | null;
   flowType?: "income" | "spending" | "transfer" | "other";
+};
+
+export type DailyMoneyActivity = {
+  date: string;
+  income: number;
+  spending: number;
+  internalTransfers: number;
+  transactionCount: number;
+  pendingCount: number;
+  transferCount: number;
+};
+
+export type CalendarMonthData = MoneyFlow & {
+  activeTransactionDays: number;
+  days: DailyMoneyActivity[];
+  transactions: Transaction[];
 };
 
 export type MonthlyPlanItem = {
