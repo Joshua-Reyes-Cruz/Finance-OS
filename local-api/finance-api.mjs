@@ -46,6 +46,53 @@ const PLAID_HOSTS = {
 
 const REAL_DATA_ACKNOWLEDGEMENT = "I_UNDERSTAND";
 const MAX_TRANSACTION_HISTORY_DAYS = 730;
+const PAYROLL_SCHEMA_VERSION = "finance-os-payroll-v1";
+const PAYROLL_RECONCILIATION_TOLERANCE = 0.05;
+const PAYROLL_NUMERIC_FIELDS = [
+  "base_salary",
+  "stock_award_income",
+  "other_earnings",
+  "total_earnings",
+  "federal_income_tax",
+  "social_security_tax",
+  "medicare_tax",
+  "wa_cares_tax",
+  "total_taxes",
+  "hsa_employee_contribution",
+  "employee_life_insurance",
+  "long_term_disability_imputed_income",
+  "espp_contribution",
+  "total_benefits",
+  "retirement_401k_pretax",
+  "retirement_401k_roth",
+  "total_retirement",
+  "imputed_life_insurance",
+  "espp_disqualifying_disposition",
+  "employer_401k_match",
+  "employer_hsa_contribution",
+  "stock_award_taxes_offset",
+  "long_term_disability_offset",
+  "stock_award_income_offset",
+  "total_other_deductions",
+  "federal_taxable_wages",
+  "net_pay",
+  "employee_direct_investments",
+  "employer_direct_investments",
+  "stock_award_net_value",
+  "wealth_received",
+  "paystub_reconciliation_difference",
+];
+const PAYROLL_STORAGE_FIELDS = [
+  "schema_version",
+  "employer",
+  "pay_date",
+  "period_start",
+  "period_end",
+  "pay_frequency",
+  ...PAYROLL_NUMERIC_FIELDS,
+  "source_file",
+  "source_document_sha256",
+];
 
 class FinanceApiError extends Error {
   constructor(status, message, details = {}) {
@@ -59,6 +106,23 @@ class FinanceApiError extends Error {
 function numberFrom(value, fallback = 0) {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function roundMoney(value) {
+  return Math.round((numberFrom(value) + Number.EPSILON) * 100) / 100;
+}
+
+function validIsoDate(value) {
+  const date = String(value || "").trim();
+  return (
+    /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(date) &&
+    !Number.isNaN(parseDate(date).getTime()) &&
+    isoDate(parseDate(date)) === date
+  );
+}
+
+function payrollDifference(left, right) {
+  return Math.abs(roundMoney(left) - roundMoney(right));
 }
 
 function booleanFrom(value, fallback = false) {
@@ -288,8 +352,43 @@ function isLoan(row) {
   return String(row.type).toLowerCase() === "loan";
 }
 
+function manualInvestmentSubtype(value, accountName = "") {
+  const evidence = `${value || ""} ${accountName || ""}`.toUpperCase();
+  if (/401\s*\(?K\)?|NETBENEFITS/.test(evidence)) return "401k";
+  if (/\bHSA\b|HEALTH SAVINGS/.test(evidence)) return "hsa";
+  if (/ROTH/.test(evidence)) return "roth_ira";
+  if (/\bIRA\b/.test(evidence)) return "ira";
+  return "brokerage";
+}
+
+function investmentDestination(row) {
+  if (numberFrom(row.amount) >= 0) return null;
+  const evidence = [
+    row.category_primary,
+    row.category_detailed,
+    row.name,
+    row.merchant_name,
+    row.account_name,
+    row.institution_name,
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toUpperCase();
+  if (/\bHSA\b|HEALTH SAVINGS/.test(evidence)) return "HSA";
+  if (/401\s*\(?K\)?|NETBENEFITS/.test(evidence)) return "401(k)";
+  if (/ROTH/.test(evidence)) return "Roth IRA";
+  if (/\bIRA\b/.test(evidence)) return "IRA";
+  if (/FIDELITY|FID BKG|SCHWAB|VANGUARD|ROBINHOOD|BROKERAGE|INVESTMENT/.test(evidence)) {
+    return evidence.includes("FIDELITY") || evidence.includes("FID BKG")
+      ? "Fidelity (unassigned)"
+      : "Investment account";
+  }
+  return null;
+}
+
 function isTransfer(row) {
   if (row.reconciled_transfer) return true;
+  if (investmentDestination(row)) return true;
   return String(row.category_primary || "")
     .toUpperCase()
     .includes("TRANSFER");
@@ -311,6 +410,166 @@ function isIncome(row) {
 
 function isSpending(row) {
   return numberFrom(row.amount) < 0 && !isTransfer(row);
+}
+
+function normalizePayrollStatement(raw, index) {
+  const rowNumber = index + 2;
+  if (String(raw?.schema_version || "").trim() !== PAYROLL_SCHEMA_VERSION) {
+    throw new FinanceApiError(
+      400,
+      `Payroll row ${rowNumber} must use schema_version ${PAYROLL_SCHEMA_VERSION}.`,
+    );
+  }
+  const employer = String(raw?.employer || "").trim().slice(0, 160);
+  const payDate = String(raw?.pay_date || "").trim();
+  const periodStart = String(raw?.period_start || "").trim();
+  const periodEnd = String(raw?.period_end || "").trim();
+  const payFrequency = String(raw?.pay_frequency || "").trim().toLowerCase().slice(0, 40);
+  if (!employer || !validIsoDate(payDate) || !validIsoDate(periodStart) || !validIsoDate(periodEnd)) {
+    throw new FinanceApiError(
+      400,
+      `Payroll row ${rowNumber} needs an employer and valid ISO pay-period dates.`,
+    );
+  }
+  if (periodStart > periodEnd) {
+    throw new FinanceApiError(400, `Payroll row ${rowNumber} has an inverted pay period.`);
+  }
+  if (!payFrequency) {
+    throw new FinanceApiError(400, `Payroll row ${rowNumber} needs a pay frequency.`);
+  }
+
+  const values = {};
+  for (const field of PAYROLL_NUMERIC_FIELDS) {
+    const value = Number(raw?.[field]);
+    if (!Number.isFinite(value)) {
+      throw new FinanceApiError(
+        400,
+        `Payroll row ${rowNumber} contains an invalid ${field.replaceAll("_", " ")}.`,
+      );
+    }
+    if (field !== "paystub_reconciliation_difference" && value < 0) {
+      throw new FinanceApiError(
+        400,
+        `Payroll row ${rowNumber} contains a negative ${field.replaceAll("_", " ")}.`,
+      );
+    }
+    values[field] = roundMoney(value);
+  }
+
+  const checks = [
+    [
+      "total earnings",
+      values.total_earnings,
+      values.base_salary + values.stock_award_income + values.other_earnings,
+    ],
+    [
+      "total taxes",
+      values.total_taxes,
+      values.federal_income_tax + values.social_security_tax +
+        values.medicare_tax + values.wa_cares_tax,
+    ],
+    [
+      "total benefits",
+      values.total_benefits,
+      values.hsa_employee_contribution + values.employee_life_insurance +
+        values.espp_contribution - values.long_term_disability_imputed_income,
+    ],
+    [
+      "total retirement",
+      values.total_retirement,
+      values.retirement_401k_pretax + values.retirement_401k_roth,
+    ],
+    [
+      "total other deductions",
+      values.total_other_deductions,
+      values.long_term_disability_offset + values.stock_award_income_offset -
+        values.stock_award_taxes_offset,
+    ],
+    [
+      "net pay",
+      values.net_pay,
+      values.total_earnings - values.total_taxes - values.total_benefits -
+        values.total_retirement - values.total_other_deductions,
+    ],
+    [
+      "federal taxable wages",
+      values.federal_taxable_wages,
+      values.total_earnings - values.retirement_401k_pretax -
+        values.hsa_employee_contribution + values.imputed_life_insurance +
+        values.long_term_disability_imputed_income +
+        values.espp_disqualifying_disposition,
+    ],
+    [
+      "employee direct investments",
+      values.employee_direct_investments,
+      values.hsa_employee_contribution + values.espp_contribution +
+        values.retirement_401k_pretax + values.retirement_401k_roth,
+    ],
+    [
+      "employer direct investments",
+      values.employer_direct_investments,
+      values.employer_401k_match + values.employer_hsa_contribution,
+    ],
+    [
+      "stock award net value",
+      values.stock_award_net_value,
+      values.stock_award_income - values.stock_award_taxes_offset,
+    ],
+    [
+      "wealth received",
+      values.wealth_received,
+      values.net_pay + values.employee_direct_investments +
+        values.employer_direct_investments + values.stock_award_net_value,
+    ],
+  ];
+  for (const [label, supplied, expected] of checks) {
+    if (payrollDifference(supplied, expected) > PAYROLL_RECONCILIATION_TOLERANCE) {
+      throw new FinanceApiError(
+        400,
+        `Payroll row ${rowNumber} does not reconcile: ${label} differs by more than five cents.`,
+      );
+    }
+  }
+  const calculatedDifference =
+    values.total_earnings - values.total_taxes - values.total_benefits -
+    values.total_retirement - values.total_other_deductions - values.net_pay;
+  if (
+    Math.abs(values.paystub_reconciliation_difference) > PAYROLL_RECONCILIATION_TOLERANCE ||
+    Math.abs(calculatedDifference) > PAYROLL_RECONCILIATION_TOLERANCE
+  ) {
+    throw new FinanceApiError(
+      400,
+      `Payroll row ${rowNumber} has a paystub reconciliation difference above five cents.`,
+    );
+  }
+
+  const sourceFile = String(raw?.source_file || "pay statement").trim().slice(0, 240);
+  const sourceHash = String(raw?.source_document_sha256 || "")
+    .trim()
+    .toLowerCase()
+    .slice(0, 64);
+  if (sourceHash && !/^[a-f0-9]{64}$/.test(sourceHash)) {
+    throw new FinanceApiError(400, `Payroll row ${rowNumber} has an invalid source hash.`);
+  }
+  const suppliedId = String(raw?.statement_id || "").trim().toLowerCase();
+  const generatedId = `payroll:${createHash("sha256")
+    .update(`${employer}|${payDate}|${periodStart}|${periodEnd}|${sourceHash}`)
+    .digest("hex")
+    .slice(0, 40)}`;
+  const id = /^payroll:[a-f0-9]{32,64}$/.test(suppliedId) ? suppliedId : generatedId;
+  return {
+    id,
+    schema_version: PAYROLL_SCHEMA_VERSION,
+    employer,
+    pay_date: payDate,
+    period_start: periodStart,
+    period_end: periodEnd,
+    pay_frequency: payFrequency,
+    ...values,
+    paystub_reconciliation_difference: roundMoney(calculatedDifference),
+    source_file: sourceFile || "pay statement",
+    source_document_sha256: sourceHash || null,
+  };
 }
 
 function percentChange(current, previous) {
@@ -575,7 +834,32 @@ export class LocalFinanceService {
         name TEXT NOT NULL,
         value REAL NOT NULL DEFAULT 0,
         gain REAL NOT NULL DEFAULT 0,
+        quantity REAL,
+        price REAL,
+        cost_basis REAL,
+        total_gain REAL,
+        as_of_date TEXT,
+        position_type TEXT NOT NULL DEFAULT 'security',
+        source TEXT NOT NULL DEFAULT 'plaid',
         updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS holding_snapshots (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        snapshot_date TEXT NOT NULL,
+        security_id TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        name TEXT NOT NULL,
+        position_type TEXT NOT NULL DEFAULT 'security',
+        quantity REAL,
+        price REAL,
+        value REAL NOT NULL DEFAULT 0,
+        cost_basis REAL,
+        total_gain REAL,
+        gain_percent REAL NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT 'manual',
+        created_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS balance_snapshots (
@@ -603,11 +887,74 @@ export class LocalFinanceService {
         id TEXT PRIMARY KEY,
         institution_id TEXT NOT NULL REFERENCES institutions(id) ON DELETE CASCADE,
         account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        batch_id TEXT,
+        import_type TEXT NOT NULL DEFAULT 'transactions',
+        snapshot_date TEXT,
         file_name TEXT,
         row_count INTEGER NOT NULL,
         imported_count INTEGER NOT NULL,
         duplicate_count INTEGER NOT NULL,
         created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS payroll_imports (
+        id TEXT PRIMARY KEY,
+        file_name TEXT NOT NULL,
+        row_count INTEGER NOT NULL,
+        imported_count INTEGER NOT NULL,
+        duplicate_count INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS payroll_statements (
+        id TEXT PRIMARY KEY,
+        schema_version TEXT NOT NULL,
+        employer TEXT NOT NULL,
+        pay_date TEXT NOT NULL,
+        period_start TEXT NOT NULL,
+        period_end TEXT NOT NULL,
+        pay_frequency TEXT NOT NULL,
+        base_salary REAL NOT NULL,
+        stock_award_income REAL NOT NULL,
+        other_earnings REAL NOT NULL,
+        total_earnings REAL NOT NULL,
+        federal_income_tax REAL NOT NULL,
+        social_security_tax REAL NOT NULL,
+        medicare_tax REAL NOT NULL,
+        wa_cares_tax REAL NOT NULL,
+        total_taxes REAL NOT NULL,
+        hsa_employee_contribution REAL NOT NULL,
+        employee_life_insurance REAL NOT NULL,
+        long_term_disability_imputed_income REAL NOT NULL,
+        espp_contribution REAL NOT NULL,
+        total_benefits REAL NOT NULL,
+        retirement_401k_pretax REAL NOT NULL,
+        retirement_401k_roth REAL NOT NULL,
+        total_retirement REAL NOT NULL,
+        imputed_life_insurance REAL NOT NULL,
+        espp_disqualifying_disposition REAL NOT NULL,
+        employer_401k_match REAL NOT NULL,
+        employer_hsa_contribution REAL NOT NULL,
+        stock_award_taxes_offset REAL NOT NULL,
+        long_term_disability_offset REAL NOT NULL,
+        stock_award_income_offset REAL NOT NULL,
+        total_other_deductions REAL NOT NULL,
+        federal_taxable_wages REAL NOT NULL,
+        net_pay REAL NOT NULL,
+        employee_direct_investments REAL NOT NULL,
+        employer_direct_investments REAL NOT NULL,
+        stock_award_net_value REAL NOT NULL,
+        wealth_received REAL NOT NULL,
+        paystub_reconciliation_difference REAL NOT NULL,
+        source_file TEXT NOT NULL,
+        source_document_sha256 TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS payroll_import_rows (
+        import_id TEXT NOT NULL REFERENCES payroll_imports(id) ON DELETE CASCADE,
+        statement_id TEXT NOT NULL REFERENCES payroll_statements(id) ON DELETE CASCADE,
+        PRIMARY KEY (import_id, statement_id)
       );
 
       CREATE TABLE IF NOT EXISTS local_metadata (
@@ -623,10 +970,18 @@ export class LocalFinanceService {
         ON transactions(merchant_name);
       CREATE INDEX IF NOT EXISTS ix_snapshots_date
         ON balance_snapshots(snapshot_date);
+      CREATE INDEX IF NOT EXISTS ix_holding_snapshots_account_date
+        ON holding_snapshots(account_id, snapshot_date DESC);
       CREATE INDEX IF NOT EXISTS ix_sync_history_completed
         ON sync_history(completed_at DESC);
       CREATE INDEX IF NOT EXISTS ix_manual_imports_created
         ON manual_imports(created_at DESC);
+      CREATE INDEX IF NOT EXISTS ix_payroll_statements_pay_date
+        ON payroll_statements(pay_date DESC);
+      CREATE INDEX IF NOT EXISTS ix_payroll_imports_created
+        ON payroll_imports(created_at DESC);
+      CREATE INDEX IF NOT EXISTS ix_payroll_import_rows_statement
+        ON payroll_import_rows(statement_id);
     `);
 
     const institutionColumns = new Set(
@@ -647,6 +1002,44 @@ export class LocalFinanceService {
     for (const [column, definition] of institutionMigrations) {
       if (!institutionColumns.has(column)) {
         this.db.exec(`ALTER TABLE institutions ADD COLUMN ${column} ${definition}`);
+      }
+    }
+
+    const holdingColumns = new Set(
+      this.db
+        .prepare("PRAGMA table_info(holdings)")
+        .all()
+        .map((column) => column.name),
+    );
+    const holdingMigrations = [
+      ["quantity", "REAL"],
+      ["price", "REAL"],
+      ["cost_basis", "REAL"],
+      ["total_gain", "REAL"],
+      ["as_of_date", "TEXT"],
+      ["position_type", "TEXT NOT NULL DEFAULT 'security'"],
+      ["source", "TEXT NOT NULL DEFAULT 'plaid'"],
+    ];
+    for (const [column, definition] of holdingMigrations) {
+      if (!holdingColumns.has(column)) {
+        this.db.exec(`ALTER TABLE holdings ADD COLUMN ${column} ${definition}`);
+      }
+    }
+
+    const manualImportColumns = new Set(
+      this.db
+        .prepare("PRAGMA table_info(manual_imports)")
+        .all()
+        .map((column) => column.name),
+    );
+    const manualImportMigrations = [
+      ["batch_id", "TEXT"],
+      ["import_type", "TEXT NOT NULL DEFAULT 'transactions'"],
+      ["snapshot_date", "TEXT"],
+    ];
+    for (const [column, definition] of manualImportMigrations) {
+      if (!manualImportColumns.has(column)) {
+        this.db.exec(`ALTER TABLE manual_imports ADD COLUMN ${column} ${definition}`);
       }
     }
 
@@ -1082,8 +1475,10 @@ export class LocalFinanceService {
     const remove = this.db.prepare("DELETE FROM holdings WHERE account_id = ?");
     const insert = this.db.prepare(`
       INSERT INTO holdings (
-        id, account_id, security_id, symbol, name, value, gain, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        id, account_id, security_id, symbol, name, value, gain,
+        quantity, price, cost_basis, total_gain, as_of_date,
+        position_type, source, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'security', 'plaid', ?)
     `);
     const totals = new Map();
 
@@ -1095,6 +1490,7 @@ export class LocalFinanceService {
         const security = securities.get(holding.security_id) ?? {};
         const value = numberFrom(holding.institution_value);
         const costBasis = numberFrom(holding.cost_basis);
+        const totalGain = value - costBasis;
         const gain = costBasis > 0 ? ((value - costBasis) / costBasis) * 100 : 0;
         insert.run(
           `${holding.account_id}:${holding.security_id}`,
@@ -1104,6 +1500,13 @@ export class LocalFinanceService {
           security.name || "Investment",
           value,
           gain,
+          holding.quantity == null ? null : numberFrom(holding.quantity),
+          holding.institution_price == null
+            ? null
+            : numberFrom(holding.institution_price),
+          holding.cost_basis == null ? null : costBasis,
+          holding.cost_basis == null ? null : totalGain,
+          isoDate(this.now()),
           now,
         );
         totals.set(
@@ -1587,14 +1990,16 @@ export class LocalFinanceService {
       this.db
         .prepare(`
           INSERT INTO manual_imports (
-            id, institution_id, account_id, file_name, row_count,
-            imported_count, duplicate_count, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            id, institution_id, account_id, batch_id, import_type,
+            snapshot_date, file_name, row_count, imported_count,
+            duplicate_count, created_at
+          ) VALUES (?, ?, ?, ?, 'transactions', NULL, ?, ?, ?, ?, ?)
         `)
         .run(
           importId,
           institution.id,
           account.id,
+          importId,
           String(payload.fileName || "statement.csv").slice(0, 240),
           rows.length,
           imported,
@@ -1625,6 +2030,638 @@ export class LocalFinanceService {
           .prepare("SELECT COUNT(*) AS count FROM transactions WHERE account_id = ?")
           .get(account.id).count || 0,
       ),
+    };
+  }
+
+  importManualHoldings(payload = {}) {
+    const institutionName = String(payload.institutionName || "")
+      .trim()
+      .slice(0, 120);
+    const snapshotDate = String(payload.snapshotDate || "").trim();
+    const rawAccounts = Array.isArray(payload.accounts) ? payload.accounts : [];
+    if (!institutionName) {
+      throw new FinanceApiError(400, "An institution name is required.");
+    }
+    if (
+      !/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(snapshotDate) ||
+      Number.isNaN(parseDate(snapshotDate).getTime()) ||
+      isoDate(parseDate(snapshotDate)) !== snapshotDate
+    ) {
+      throw new FinanceApiError(400, "A valid holdings snapshot date is required.");
+    }
+    if (!rawAccounts.length) {
+      throw new FinanceApiError(400, "The CSV did not contain any investment accounts.");
+    }
+    if (rawAccounts.length > 100) {
+      throw new FinanceApiError(413, "Import at most 100 accounts in one snapshot.");
+    }
+
+    const accounts = rawAccounts.map((rawAccount, accountIndex) => {
+      const name = String(rawAccount?.name || "").trim().slice(0, 120);
+      const mask = String(rawAccount?.mask || "")
+        .replace(/\D/g, "")
+        .slice(-4) || null;
+      const subtype = manualInvestmentSubtype(rawAccount?.type, name);
+      const rawHoldings = Array.isArray(rawAccount?.holdings)
+        ? rawAccount.holdings
+        : [];
+      if (!name) {
+        throw new FinanceApiError(400, `Investment account ${accountIndex + 1} needs a name.`);
+      }
+      if (!rawHoldings.length) {
+        throw new FinanceApiError(400, `${name} did not contain any holdings.`);
+      }
+      if (rawHoldings.length > 20_000) {
+        throw new FinanceApiError(413, `${name} contains too many holdings for one snapshot.`);
+      }
+
+      const holdings = rawHoldings.map((rawHolding, holdingIndex) => {
+        const symbol = String(rawHolding?.symbol || "—").trim().slice(0, 32) || "—";
+        const holdingName = String(rawHolding?.name || symbol)
+          .trim()
+          .slice(0, 240) || symbol;
+        const value = Number(rawHolding?.value);
+        const quantity = rawHolding?.quantity == null || rawHolding.quantity === ""
+          ? null
+          : Number(rawHolding.quantity);
+        const price = rawHolding?.price == null || rawHolding.price === ""
+          ? null
+          : Number(rawHolding.price);
+        const costBasis = rawHolding?.costBasis == null || rawHolding.costBasis === ""
+          ? null
+          : Number(rawHolding.costBasis);
+        const suppliedTotalGain =
+          rawHolding?.totalGain == null || rawHolding.totalGain === ""
+            ? null
+            : Number(rawHolding.totalGain);
+        const suppliedGainPercent =
+          rawHolding?.gainPercent == null || rawHolding.gainPercent === ""
+            ? null
+            : Number(rawHolding.gainPercent);
+        if (
+          !Number.isFinite(value) ||
+          (quantity != null && !Number.isFinite(quantity)) ||
+          (price != null && !Number.isFinite(price)) ||
+          (costBasis != null && !Number.isFinite(costBasis)) ||
+          (suppliedTotalGain != null && !Number.isFinite(suppliedTotalGain)) ||
+          (suppliedGainPercent != null && !Number.isFinite(suppliedGainPercent))
+        ) {
+          throw new FinanceApiError(
+            400,
+            `${name} holding ${holdingIndex + 1} contains an invalid number.`,
+          );
+        }
+        const totalGain = suppliedTotalGain ?? (costBasis == null ? null : value - costBasis);
+        const gainPercent = suppliedGainPercent ??
+          (costBasis != null && costBasis > 0 ? ((value - costBasis) / costBasis) * 100 : 0);
+        return {
+          symbol,
+          name: holdingName,
+          positionType: String(rawHolding?.positionType || "security")
+            .trim()
+            .toLowerCase()
+            .slice(0, 40) || "security",
+          value: Math.round(value * 100) / 100,
+          quantity,
+          price,
+          costBasis,
+          totalGain,
+          gainPercent,
+        };
+      });
+      const derivedBalance = holdings.reduce((sum, holding) => sum + holding.value, 0);
+      const suppliedBalance =
+        rawAccount?.balance == null || rawAccount.balance === ""
+          ? derivedBalance
+          : Number(rawAccount.balance);
+      if (!Number.isFinite(suppliedBalance)) {
+        throw new FinanceApiError(400, `${name} contains an invalid account balance.`);
+      }
+      return {
+        name,
+        mask,
+        subtype,
+        balance: Math.round(suppliedBalance * 100) / 100,
+        holdings,
+      };
+    });
+
+    const totalRows = accounts.reduce((sum, account) => sum + account.holdings.length, 0);
+    if (totalRows > 50_000) {
+      throw new FinanceApiError(413, "Import at most 50,000 holdings in one snapshot.");
+    }
+
+    const now = this.now().toISOString();
+    const batchId = randomUUID();
+    let institution = this.db
+      .prepare(`
+        SELECT id
+        FROM institutions
+        WHERE source = 'manual' AND lower(name) = lower(?)
+        ORDER BY created_at
+        LIMIT 1
+      `)
+      .get(institutionName);
+    const summaries = [];
+
+    this.db.exec("BEGIN");
+    try {
+      if (!institution) {
+        const id = randomUUID();
+        this.db
+          .prepare(`
+            INSERT INTO institutions (
+              id, plaid_item_id, plaid_institution_id, name,
+              encrypted_access_token, source, requested_history_days,
+              transaction_sync_state, transaction_last_attempt_at,
+              last_synced_at, created_at
+            ) VALUES (?, ?, NULL, ?, 'manual', 'manual', NULL, 'manual', ?, ?, ?)
+          `)
+          .run(id, `manual:${id}`, institutionName, now, now, now);
+        institution = { id };
+      }
+
+      const findAccount = this.db.prepare(`
+        SELECT id
+        FROM accounts
+        WHERE institution_id = ?
+          AND lower(name) = lower(?)
+          AND COALESCE(mask, '') = COALESCE(?, '')
+        LIMIT 1
+      `);
+      const insertAccount = this.db.prepare(`
+        INSERT INTO accounts (
+          id, institution_id, name, official_name, mask, type, subtype,
+          current_balance, available_balance, credit_limit, currency,
+          last_synced_at
+        ) VALUES (?, ?, ?, ?, ?, 'investment', ?, ?, NULL, NULL, 'USD', ?)
+      `);
+      const updateAccount = this.db.prepare(`
+        UPDATE accounts
+        SET type = 'investment', subtype = ?, current_balance = ?, last_synced_at = ?
+        WHERE id = ?
+      `);
+      const latestSnapshot = this.db.prepare(`
+        SELECT MAX(snapshot_date) AS snapshot_date
+        FROM holding_snapshots
+        WHERE account_id = ?
+      `);
+      const clearSnapshot = this.db.prepare(
+        "DELETE FROM holding_snapshots WHERE account_id = ? AND snapshot_date = ?",
+      );
+      const insertSnapshot = this.db.prepare(`
+        INSERT INTO holding_snapshots (
+          id, account_id, snapshot_date, security_id, symbol, name,
+          position_type, quantity, price, value, cost_basis, total_gain,
+          gain_percent, source, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?)
+      `);
+      const clearCurrent = this.db.prepare("DELETE FROM holdings WHERE account_id = ?");
+      const insertCurrent = this.db.prepare(`
+        INSERT INTO holdings (
+          id, account_id, security_id, symbol, name, value, gain,
+          quantity, price, cost_basis, total_gain, as_of_date,
+          position_type, source, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?)
+      `);
+      const saveBalanceSnapshot = this.db.prepare(`
+        INSERT INTO balance_snapshots (
+          account_id, snapshot_date, current_balance, available_balance, recorded_at
+        ) VALUES (?, ?, ?, NULL, ?)
+        ON CONFLICT(account_id, snapshot_date) DO UPDATE SET
+          current_balance = excluded.current_balance,
+          available_balance = excluded.available_balance,
+          recorded_at = excluded.recorded_at
+      `);
+      const saveImport = this.db.prepare(`
+        INSERT INTO manual_imports (
+          id, institution_id, account_id, batch_id, import_type,
+          snapshot_date, file_name, row_count, imported_count,
+          duplicate_count, created_at
+        ) VALUES (?, ?, ?, ?, 'holdings', ?, ?, ?, ?, 0, ?)
+      `);
+
+      for (const accountPayload of accounts) {
+        let account = findAccount.get(
+          institution.id,
+          accountPayload.name,
+          accountPayload.mask,
+        );
+        if (!account) {
+          const id = randomUUID();
+          insertAccount.run(
+            id,
+            institution.id,
+            accountPayload.name,
+            `${institutionName} ${accountPayload.name}`,
+            accountPayload.mask,
+            accountPayload.subtype,
+            accountPayload.balance,
+            now,
+          );
+          account = { id };
+        }
+
+        const priorDate = latestSnapshot.get(account.id)?.snapshot_date ?? null;
+        const becomesCurrent = !priorDate || snapshotDate >= priorDate;
+        clearSnapshot.run(account.id, snapshotDate);
+        if (becomesCurrent) clearCurrent.run(account.id);
+
+        for (const holding of accountPayload.holdings) {
+          const securityHash = createHash("sha256")
+            .update(`${holding.symbol}|${holding.name}|${holding.positionType}`)
+            .digest("hex")
+            .slice(0, 32);
+          const securityId = `manual:${securityHash}`;
+          insertSnapshot.run(
+            `${account.id}:${snapshotDate}:${securityHash}`,
+            account.id,
+            snapshotDate,
+            securityId,
+            holding.symbol,
+            holding.name,
+            holding.positionType,
+            holding.quantity,
+            holding.price,
+            holding.value,
+            holding.costBasis,
+            holding.totalGain,
+            holding.gainPercent,
+            now,
+          );
+          if (becomesCurrent) {
+            insertCurrent.run(
+              `${account.id}:${securityId}`,
+              account.id,
+              securityId,
+              holding.symbol,
+              holding.name,
+              holding.value,
+              holding.gainPercent,
+              holding.quantity,
+              holding.price,
+              holding.costBasis,
+              holding.totalGain,
+              snapshotDate,
+              holding.positionType,
+              now,
+            );
+          }
+        }
+        if (becomesCurrent) {
+          updateAccount.run(
+            accountPayload.subtype,
+            accountPayload.balance,
+            now,
+            account.id,
+          );
+        }
+        saveBalanceSnapshot.run(
+          account.id,
+          snapshotDate,
+          accountPayload.balance,
+          now,
+        );
+        const importId = randomUUID();
+        saveImport.run(
+          importId,
+          institution.id,
+          account.id,
+          batchId,
+          snapshotDate,
+          String(payload.fileName || "holdings.csv").slice(0, 240),
+          accountPayload.holdings.length,
+          accountPayload.holdings.length,
+          now,
+        );
+        summaries.push({
+          id: account.id,
+          name: accountPayload.name,
+          mask: accountPayload.mask,
+          type: accountType({ type: "investment", subtype: accountPayload.subtype }),
+          balance: accountPayload.balance,
+          holdings: accountPayload.holdings.length,
+          current: becomesCurrent,
+        });
+      }
+
+      this.db
+        .prepare(`
+          UPDATE institutions
+          SET last_synced_at = ?, transaction_last_attempt_at = ?
+          WHERE id = ?
+        `)
+        .run(now, now, institution.id);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+
+    return {
+      batchId,
+      institution: institutionName,
+      snapshotDate,
+      accountCount: summaries.length,
+      holdingCount: totalRows,
+      totalBalance: Math.round(
+        summaries.reduce((sum, account) => sum + account.balance, 0) * 100,
+      ) / 100,
+      accounts: summaries,
+    };
+  }
+
+  importPayrollStatements(payload = {}) {
+    const rawStatements = Array.isArray(payload.statements) ? payload.statements : [];
+    if (!rawStatements.length) {
+      throw new FinanceApiError(400, "The payroll CSV did not contain any statements.");
+    }
+    if (rawStatements.length > 5_000) {
+      throw new FinanceApiError(413, "Import at most 5,000 payroll statements at a time.");
+    }
+    const statements = rawStatements.map(normalizePayrollStatement);
+    const now = this.now().toISOString();
+    const batchId = randomUUID();
+    const fileName = String(payload.fileName || "payroll.csv").trim().slice(0, 240) || "payroll.csv";
+    const insertStatement = this.db.prepare(`
+      INSERT INTO payroll_statements (
+        id, ${PAYROLL_STORAGE_FIELDS.join(", ")}, created_at
+      ) VALUES (
+        ?, ${PAYROLL_STORAGE_FIELDS.map(() => "?").join(", ")}, ?
+      )
+      ON CONFLICT(id) DO NOTHING
+    `);
+    const findStatement = this.db.prepare(`
+      SELECT id, employer, pay_date, total_earnings, net_pay, source_document_sha256
+      FROM payroll_statements
+      WHERE id = ?
+    `);
+    const mapStatement = this.db.prepare(`
+      INSERT INTO payroll_import_rows (import_id, statement_id)
+      VALUES (?, ?)
+      ON CONFLICT(import_id, statement_id) DO NOTHING
+    `);
+    let imported = 0;
+    let duplicates = 0;
+    const seen = new Set();
+
+    this.db.exec("BEGIN");
+    try {
+      this.db
+        .prepare(`
+          INSERT INTO payroll_imports (
+            id, file_name, row_count, imported_count, duplicate_count, created_at
+          ) VALUES (?, ?, ?, 0, 0, ?)
+        `)
+        .run(batchId, fileName, rawStatements.length, now);
+      for (const statement of statements) {
+        if (seen.has(statement.id)) {
+          duplicates += 1;
+          continue;
+        }
+        seen.add(statement.id);
+        const existing = findStatement.get(statement.id);
+        if (
+          existing &&
+          (
+            existing.employer !== statement.employer ||
+            existing.pay_date !== statement.pay_date ||
+            payrollDifference(existing.total_earnings, statement.total_earnings) > 0.01 ||
+            payrollDifference(existing.net_pay, statement.net_pay) > 0.01 ||
+            (
+              existing.source_document_sha256 &&
+              statement.source_document_sha256 &&
+              existing.source_document_sha256 !== statement.source_document_sha256
+            )
+          )
+        ) {
+          throw new FinanceApiError(
+            409,
+            `Payroll statement ${statement.id} conflicts with a different saved statement.`,
+          );
+        }
+        const result = insertStatement.run(
+          statement.id,
+          ...PAYROLL_STORAGE_FIELDS.map((field) => statement[field]),
+          now,
+        );
+        if (Number(result.changes || 0) > 0) imported += 1;
+        else duplicates += 1;
+        mapStatement.run(batchId, statement.id);
+      }
+      this.db
+        .prepare(`
+          UPDATE payroll_imports
+          SET imported_count = ?, duplicate_count = ?
+          WHERE id = ?
+        `)
+        .run(imported, duplicates, batchId);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+
+    const uniqueStatements = Array.from(
+      new Map(statements.map((statement) => [statement.id, statement])).values(),
+    );
+    return {
+      batchId,
+      fileName,
+      rows: rawStatements.length,
+      statements: uniqueStatements.length,
+      imported,
+      duplicates,
+      firstPayDate: uniqueStatements.map((row) => row.pay_date).sort()[0] || null,
+      lastPayDate: uniqueStatements.map((row) => row.pay_date).sort().at(-1) || null,
+      totalEarnings: roundMoney(
+        uniqueStatements.reduce((sum, row) => sum + row.total_earnings, 0),
+      ),
+      netPay: roundMoney(uniqueStatements.reduce((sum, row) => sum + row.net_pay, 0)),
+      employeeDirectInvestments: roundMoney(
+        uniqueStatements.reduce((sum, row) => sum + row.employee_direct_investments, 0),
+      ),
+      employerDirectInvestments: roundMoney(
+        uniqueStatements.reduce((sum, row) => sum + row.employer_direct_investments, 0),
+      ),
+      stockAwardNetValue: roundMoney(
+        uniqueStatements.reduce((sum, row) => sum + row.stock_award_net_value, 0),
+      ),
+      wealthReceived: roundMoney(
+        uniqueStatements.reduce((sum, row) => sum + row.wealth_received, 0),
+      ),
+    };
+  }
+
+  deletePayrollImport(batchId) {
+    const id = String(batchId || "").trim();
+    const imported = this.db
+      .prepare("SELECT id, file_name, row_count FROM payroll_imports WHERE id = ?")
+      .get(id);
+    if (!imported) {
+      throw new FinanceApiError(404, "The payroll import was not found.");
+    }
+    const statementIds = this.db
+      .prepare("SELECT statement_id FROM payroll_import_rows WHERE import_id = ?")
+      .all(id)
+      .map((row) => row.statement_id);
+    let removedStatements = 0;
+    this.db.exec("BEGIN");
+    try {
+      this.db.prepare("DELETE FROM payroll_imports WHERE id = ?").run(id);
+      const hasReferences = this.db.prepare(`
+        SELECT COUNT(*) AS count
+        FROM payroll_import_rows
+        WHERE statement_id = ?
+      `);
+      const deleteStatement = this.db.prepare("DELETE FROM payroll_statements WHERE id = ?");
+      for (const statementId of statementIds) {
+        if (Number(hasReferences.get(statementId).count || 0) === 0) {
+          removedStatements += Number(deleteStatement.run(statementId).changes || 0);
+        }
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    return {
+      batchId: id,
+      fileName: imported.file_name,
+      removedImportRows: Number(imported.row_count || 0),
+      removedStatements,
+    };
+  }
+
+  getPayrollRows() {
+    return this.db
+      .prepare("SELECT * FROM payroll_statements ORDER BY pay_date DESC, id")
+      .all();
+  }
+
+  getPayrollSummary() {
+    const summary = this.db
+      .prepare(`
+        SELECT
+          COUNT(*) AS statement_count,
+          MIN(pay_date) AS first_pay_date,
+          MAX(pay_date) AS last_pay_date,
+          COUNT(DISTINCT substr(pay_date, 1, 7)) AS month_count,
+          COALESCE(SUM(total_earnings), 0) AS total_earnings,
+          COALESCE(SUM(total_taxes), 0) AS total_taxes,
+          COALESCE(SUM(net_pay), 0) AS net_pay,
+          COALESCE(SUM(employee_direct_investments), 0) AS employee_direct_investments,
+          COALESCE(SUM(employer_direct_investments), 0) AS employer_direct_investments,
+          COALESCE(SUM(stock_award_net_value), 0) AS stock_award_net_value,
+          COALESCE(SUM(wealth_received), 0) AS wealth_received
+        FROM payroll_statements
+      `)
+      .get();
+    const imports = this.db
+      .prepare(`
+        SELECT
+          pi.id,
+          pi.file_name,
+          pi.row_count,
+          pi.imported_count,
+          pi.duplicate_count,
+          pi.created_at,
+          MIN(ps.pay_date) AS first_pay_date,
+          MAX(ps.pay_date) AS last_pay_date,
+          COUNT(pir.statement_id) AS statement_count
+        FROM payroll_imports pi
+        LEFT JOIN payroll_import_rows pir ON pir.import_id = pi.id
+        LEFT JOIN payroll_statements ps ON ps.id = pir.statement_id
+        GROUP BY pi.id
+        ORDER BY pi.created_at DESC
+      `)
+      .all()
+      .map((row) => ({
+        id: row.id,
+        fileName: row.file_name,
+        rowCount: Number(row.row_count || 0),
+        importedCount: Number(row.imported_count || 0),
+        duplicateCount: Number(row.duplicate_count || 0),
+        statementCount: Number(row.statement_count || 0),
+        firstPayDate: row.first_pay_date || null,
+        lastPayDate: row.last_pay_date || null,
+        importedAt: row.created_at,
+      }));
+    return {
+      schemaVersion: PAYROLL_SCHEMA_VERSION,
+      statementCount: Number(summary.statement_count || 0),
+      monthCount: Number(summary.month_count || 0),
+      firstPayDate: summary.first_pay_date || null,
+      lastPayDate: summary.last_pay_date || null,
+      totalEarnings: roundMoney(summary.total_earnings),
+      totalTaxes: roundMoney(summary.total_taxes),
+      netPay: roundMoney(summary.net_pay),
+      employeeDirectInvestments: roundMoney(summary.employee_direct_investments),
+      employerDirectInvestments: roundMoney(summary.employer_direct_investments),
+      stockAwardNetValue: roundMoney(summary.stock_award_net_value),
+      wealthReceived: roundMoney(summary.wealth_received),
+      imports,
+    };
+  }
+
+  deleteManualAccount(accountId) {
+    const account = this.db
+      .prepare(`
+        SELECT
+          a.id,
+          a.name,
+          a.institution_id,
+          i.name AS institution_name,
+          i.source AS institution_source
+        FROM accounts a
+        JOIN institutions i ON i.id = a.institution_id
+        WHERE a.id = ?
+      `)
+      .get(String(accountId || ""));
+    if (!account) {
+      throw new FinanceApiError(404, "The account was not found.");
+    }
+    if (account.institution_source !== "manual") {
+      throw new FinanceApiError(
+        403,
+        "Plaid accounts must be removed through the connection workflow, not manual deletion.",
+      );
+    }
+
+    const transactionCount = Number(
+      this.db
+        .prepare("SELECT COUNT(*) AS count FROM transactions WHERE account_id = ?")
+        .get(account.id).count || 0,
+    );
+    const holdingCount = Number(
+      this.db
+        .prepare("SELECT COUNT(*) AS count FROM holdings WHERE account_id = ?")
+        .get(account.id).count || 0,
+    );
+    let institutionDeleted = false;
+    this.db.exec("BEGIN");
+    try {
+      this.db.prepare("DELETE FROM accounts WHERE id = ?").run(account.id);
+      const remaining = Number(
+        this.db
+          .prepare("SELECT COUNT(*) AS count FROM accounts WHERE institution_id = ?")
+          .get(account.institution_id).count || 0,
+      );
+      if (remaining === 0) {
+        this.db.prepare("DELETE FROM institutions WHERE id = ?").run(account.institution_id);
+        institutionDeleted = true;
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    return {
+      account: account.name,
+      institution: account.institution_name,
+      deletedTransactions: transactionCount,
+      deletedHoldings: holdingCount,
+      institutionDeleted,
     };
   }
 
@@ -1748,6 +2785,16 @@ export class LocalFinanceService {
         FROM balance_snapshots
       `)
       .get();
+    const payrollSummary = this.db
+      .prepare(`
+        SELECT
+          COUNT(*) AS statement_count,
+          MIN(pay_date) AS first_pay_date,
+          MAX(pay_date) AS last_pay_date,
+          COUNT(DISTINCT substr(pay_date, 1, 7)) AS month_count
+        FROM payroll_statements
+      `)
+      .get();
     const institutions = this.db
       .prepare(`
         SELECT
@@ -1805,6 +2852,10 @@ export class LocalFinanceService {
       oldestBalanceSnapshotDate: snapshotSummary.oldest_snapshot_date || null,
       newestBalanceSnapshotDate: snapshotSummary.newest_snapshot_date || null,
       balanceSnapshotDays: Number(snapshotSummary.snapshot_days || 0),
+      payrollStatementCount: Number(payrollSummary.statement_count || 0),
+      oldestPayrollDate: payrollSummary.first_pay_date || null,
+      newestPayrollDate: payrollSummary.last_pay_date || null,
+      payrollMonths: Number(payrollSummary.month_count || 0),
       institutions,
     };
   }
@@ -1881,7 +2932,8 @@ export class LocalFinanceService {
       .prepare(`
         SELECT
           a.*,
-          i.name AS institution_name
+          i.name AS institution_name,
+          i.source AS institution_source
         FROM accounts a
         JOIN institutions i ON i.id = a.institution_id
         ORDER BY i.name, a.name
@@ -1976,33 +3028,39 @@ export class LocalFinanceService {
       }
     }
 
-    const points = Array.from(grouped.entries()).map(([key, rows]) => {
-      let cash = 0;
-      let investments = 0;
-      let credit = 0;
-      let loans = 0;
-      let latestDate = `${key}-01`;
-      for (const row of rows.values()) {
-        latestDate = row.snapshot_date > latestDate ? row.snapshot_date : latestDate;
-        if (isCash(row)) cash += numberFrom(row.current_balance);
-        if (isInvestment(row)) investments += numberFrom(row.current_balance);
-        if (isCredit(row)) credit += numberFrom(row.current_balance);
-        if (isLoan(row)) loans += numberFrom(row.current_balance);
-      }
-      const assets = cash + investments;
-      const liabilities = credit + loans;
-      return {
-        date: latestDate,
-        label: formatDate(latestDate, { month: "short" }),
-        netWorth: Math.round((assets - liabilities) * 100) / 100,
-        assets: Math.round(assets * 100) / 100,
-        liabilities: Math.round(liabilities * 100) / 100,
-        source: "observed",
-        cash,
-        investments,
-        credit,
-      };
-    });
+    const latestByAccount = new Map();
+    const points = Array.from(grouped.entries())
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, rows]) => {
+        for (const row of rows.values()) latestByAccount.set(row.account_id, row);
+        let cash = 0;
+        let investments = 0;
+        let credit = 0;
+        let loans = 0;
+        let latestDate = `${key}-01`;
+        for (const row of latestByAccount.values()) {
+          if (row.snapshot_date.slice(0, 7) === key) {
+            latestDate = row.snapshot_date > latestDate ? row.snapshot_date : latestDate;
+          }
+          if (isCash(row)) cash += numberFrom(row.current_balance);
+          if (isInvestment(row)) investments += numberFrom(row.current_balance);
+          if (isCredit(row)) credit += numberFrom(row.current_balance);
+          if (isLoan(row)) loans += numberFrom(row.current_balance);
+        }
+        const assets = cash + investments;
+        const liabilities = credit + loans;
+        return {
+          date: latestDate,
+          label: formatDate(latestDate, { month: "short" }),
+          netWorth: Math.round((assets - liabilities) * 100) / 100,
+          assets: Math.round(assets * 100) / 100,
+          liabilities: Math.round(liabilities * 100) / 100,
+          source: "observed",
+          cash,
+          investments,
+          credit,
+        };
+      });
 
     if (points.length === 0) {
       const cash = accounts.filter(isCash).reduce((sum, row) => sum + numberFrom(row.current_balance), 0);
@@ -2043,13 +3101,153 @@ export class LocalFinanceService {
     });
   }
 
-  buildMoneyFlow(transactions, currentMonth) {
+  buildSnapshotInvestmentFlows() {
+    const rows = this.db
+      .prepare(`
+        SELECT
+          hs.account_id,
+          hs.snapshot_date,
+          a.name AS account_name,
+          a.subtype,
+          i.name AS institution_name,
+          SUM(hs.cost_basis) AS cost_basis,
+          COUNT(hs.cost_basis) AS cost_basis_rows
+        FROM holding_snapshots hs
+        JOIN accounts a ON a.id = hs.account_id
+        JOIN institutions i ON i.id = a.institution_id
+        WHERE hs.cost_basis IS NOT NULL
+          AND lower(hs.position_type) NOT IN ('cash', 'pending')
+        GROUP BY
+          hs.account_id,
+          hs.snapshot_date,
+          a.name,
+          a.subtype,
+          i.name
+        ORDER BY hs.account_id, hs.snapshot_date
+      `)
+      .all();
+    const previousByAccount = new Map();
+    const flows = {};
+    for (const row of rows) {
+      const costBasis = numberFrom(row.cost_basis);
+      const previous = previousByAccount.get(row.account_id);
+      previousByAccount.set(row.account_id, costBasis);
+      if (previous == null) continue;
+      const increase = Math.round((costBasis - previous) * 100) / 100;
+      if (increase <= 0) continue;
+      const month = row.snapshot_date.slice(0, 7);
+      const type = accountType({ type: "investment", subtype: row.subtype });
+      const destination = `${row.institution_name} ${row.account_name}`;
+      const current = flows[month] ?? { total: 0, destinations: [] };
+      current.total = Math.round((current.total + increase) * 100) / 100;
+      current.destinations.push({
+        name: destination,
+        accountType: type,
+        amount: increase,
+        source: "snapshot-estimate",
+      });
+      flows[month] = current;
+    }
+    return flows;
+  }
+
+  buildPayrollContext(transactions) {
+    const statements = this.getPayrollRows().slice().sort((a, b) =>
+      a.pay_date.localeCompare(b.pay_date),
+    );
+    const candidates = transactions.filter((row) => !row.pending && isIncome(row));
+    const matchedTransactionIds = new Set();
+    const matchByStatementId = new Map();
+    const cents = (value) => Math.round(numberFrom(value) * 100);
+
+    for (const statement of statements) {
+      const payTime = parseDate(statement.pay_date).getTime();
+      const nearby = candidates
+        .filter((row) => {
+          if (matchedTransactionIds.has(row.id)) return false;
+          const dayDistance = Math.abs(parseDate(row.date).getTime() - payTime) / 86_400_000;
+          return dayDistance <= 5;
+        })
+        .sort((left, right) => {
+          const leftDistance = Math.abs(parseDate(left.date).getTime() - payTime);
+          const rightDistance = Math.abs(parseDate(right.date).getTime() - payTime);
+          return leftDistance - rightDistance;
+        });
+      const target = cents(statement.net_pay);
+      let selected = [];
+      const single = nearby.find((row) => Math.abs(cents(row.amount) - target) <= 2);
+      if (single) {
+        selected = [single];
+      } else {
+        outer: for (let left = 0; left < nearby.length; left += 1) {
+          for (let right = left + 1; right < nearby.length; right += 1) {
+            if (Math.abs(cents(nearby[left].amount) + cents(nearby[right].amount) - target) <= 2) {
+              selected = [nearby[left], nearby[right]];
+              break outer;
+            }
+            for (let third = right + 1; third < nearby.length; third += 1) {
+              if (
+                Math.abs(
+                  cents(nearby[left].amount) + cents(nearby[right].amount) +
+                    cents(nearby[third].amount) - target,
+                ) <= 2
+              ) {
+                selected = [nearby[left], nearby[right], nearby[third]];
+                break outer;
+              }
+            }
+          }
+        }
+      }
+      if (selected.length) {
+        matchByStatementId.set(statement.id, selected.map((row) => row.id));
+        for (const row of selected) matchedTransactionIds.add(row.id);
+      }
+    }
+    const investmentAccounts = this.getAccountRows().filter(isInvestment);
+    const destinationName = (type, fallback) => {
+      const account = investmentAccounts.find((row) => accountType(row) === type);
+      if (!account) return fallback;
+      const institution = String(account.institution_name || "").trim();
+      const name = String(account.name || type).trim();
+      return institution && !name.toLowerCase().includes(institution.toLowerCase())
+        ? `${institution} ${name}`
+        : name;
+    };
+    return {
+      statements,
+      matchedTransactionIds,
+      matchByStatementId,
+      destinationNames: {
+        retirement401k: destinationName("401(k)", "Payroll 401(k)"),
+        hsa: destinationName("HSA", "Payroll HSA"),
+      },
+    };
+  }
+
+  buildMoneyFlow(
+    transactions,
+    currentMonth,
+    snapshotInvestmentFlows = {},
+    payrollContext = null,
+  ) {
+    const payrollData = payrollContext ?? this.buildPayrollContext(transactions);
+    const payrollStatements = payrollData.statements.filter(
+      (row) => row.pay_date.slice(0, 7) === monthKey(currentMonth),
+    );
+    const hasPayroll = payrollStatements.length > 0;
     const periodRows = transactions.filter(
       (row) => !row.pending && row.date.slice(0, 7) === monthKey(currentMonth),
     );
+    const investmentRows = periodRows
+      .map((row) => ({ row, destination: investmentDestination(row) }))
+      .filter((item) => item.destination);
+    const investmentRowIds = new Set(investmentRows.map((item) => item.row.id));
     const transferRows = periodRows.filter(isTransfer);
     const matchedRows = transferRows.filter((row) => row.reconciled_transfer);
-    const reviewRows = transferRows.filter((row) => !row.reconciled_transfer);
+    const reviewRows = transferRows.filter(
+      (row) => !row.reconciled_transfer && !investmentRowIds.has(row.id),
+    );
     const internalTransfers = matchedRows.reduce(
       (sum, row) => sum + Math.abs(numberFrom(row.amount)),
       0,
@@ -2059,14 +3257,114 @@ export class LocalFinanceService {
       ? (classifiedRows / periodRows.length) * 100
       : 100;
 
-    const income = periodRows
-      .filter(isIncome)
+    const unmatchedIncomeRows = periodRows
+      .filter((row) => isIncome(row) && !payrollData.matchedTransactionIds.has(row.id));
+    const bankIncome = unmatchedIncomeRows
       .reduce((sum, row) => sum + numberFrom(row.amount), 0);
+    const payrollNetPay = payrollStatements.reduce(
+      (sum, row) => sum + numberFrom(row.net_pay),
+      0,
+    );
+    const income = bankIncome + payrollNetPay;
     const spending = Math.abs(
       periodRows.filter(isSpending).reduce((sum, row) => sum + numberFrom(row.amount), 0),
     );
+    const detectedDestinations = Array.from(
+      investmentRows.reduce((groups, item) => {
+        groups.set(
+          item.destination,
+          (groups.get(item.destination) ?? 0) + Math.abs(numberFrom(item.row.amount)),
+        );
+        return groups;
+      }, new Map()),
+      ([name, amount]) => ({
+        name,
+        accountType: name,
+        amount: Math.round(amount * 100) / 100,
+        source: "transactions",
+      }),
+    ).sort((a, b) => b.amount - a.amount);
+    const detectedInvestments = detectedDestinations.reduce(
+      (sum, destination) => sum + destination.amount,
+      0,
+    );
+    const snapshotEstimate = snapshotInvestmentFlows[monthKey(currentMonth)] ?? {
+      total: 0,
+      destinations: [],
+    };
+    const payrollEmployeeInvestments = payrollStatements.reduce(
+      (sum, row) => sum + numberFrom(row.employee_direct_investments),
+      0,
+    );
+    const payrollEmployerInvestments = payrollStatements.reduce(
+      (sum, row) => sum + numberFrom(row.employer_direct_investments),
+      0,
+    );
+    const payrollStockAwards = payrollStatements.reduce(
+      (sum, row) => sum + numberFrom(row.stock_award_net_value),
+      0,
+    );
+    const exactPayrollInvestments =
+      payrollEmployeeInvestments + payrollEmployerInvestments + payrollStockAwards;
+    const fallbackInvestments =
+      detectedInvestments > 0 ? 0 : numberFrom(snapshotEstimate.total);
+    const directPayrollInvestments = hasPayroll
+      ? exactPayrollInvestments
+      : fallbackInvestments;
+    const investmentContributions = hasPayroll
+      ? exactPayrollInvestments + detectedInvestments
+      : detectedInvestments + fallbackInvestments;
+    const payrollDestinations = [
+      {
+        name: payrollData.destinationNames.retirement401k,
+        accountType: "401(k)",
+        amount: payrollStatements.reduce(
+          (sum, row) =>
+            sum + numberFrom(row.retirement_401k_pretax) +
+              numberFrom(row.retirement_401k_roth) + numberFrom(row.employer_401k_match),
+          0,
+        ),
+        source: "payroll",
+      },
+      {
+        name: payrollData.destinationNames.hsa,
+        accountType: "HSA",
+        amount: payrollStatements.reduce(
+          (sum, row) =>
+            sum + numberFrom(row.hsa_employee_contribution) +
+              numberFrom(row.employer_hsa_contribution),
+          0,
+        ),
+        source: "payroll",
+      },
+      {
+        name: `${payrollStatements[0]?.employer || "Employer"} ESPP`,
+        accountType: "ESPP",
+        amount: payrollStatements.reduce(
+          (sum, row) => sum + numberFrom(row.espp_contribution),
+          0,
+        ),
+        source: "payroll",
+      },
+      {
+        name: `${payrollStatements[0]?.employer || "Employer"} stock award`,
+        accountType: "Stock award",
+        amount: payrollStockAwards,
+        source: "payroll",
+      },
+    ]
+      .filter((destination) => destination.amount > 0)
+      .map((destination) => ({
+        ...destination,
+        amount: roundMoney(destination.amount),
+      }));
+    const investmentDestinations = hasPayroll
+      ? [...payrollDestinations, ...detectedDestinations]
+      : detectedInvestments > 0
+        ? detectedDestinations
+        : snapshotEstimate.destinations;
     const incomeSourceRows = Array.from(
-      periodRows.filter(isIncome).reduce((groups, row) => {
+      unmatchedIncomeRows.reduce((groups, row) => {
         const name = String(row.merchant_name || row.name || "Detected income").trim();
         const current = groups.get(name) ?? { amount: 0, transactionCount: 0 };
         current.amount += numberFrom(row.amount);
@@ -2076,6 +3374,22 @@ export class LocalFinanceService {
       }, new Map()),
       ([name, value]) => ({ name, ...value }),
     ).sort((a, b) => b.amount - a.amount);
+    for (const statement of payrollStatements) {
+      const existing = incomeSourceRows.find(
+        (source) => source.name === `${statement.employer} net pay`,
+      );
+      if (existing) {
+        existing.amount += numberFrom(statement.net_pay);
+        existing.transactionCount += 1;
+      } else {
+        incomeSourceRows.push({
+          name: `${statement.employer} net pay`,
+          amount: numberFrom(statement.net_pay),
+          transactionCount: 1,
+        });
+      }
+    }
+    incomeSourceRows.sort((a, b) => b.amount - a.amount);
     const primaryIncomeSources = incomeSourceRows.slice(0, 5);
     const otherIncomeSources = incomeSourceRows.slice(5);
     if (otherIncomeSources.length) {
@@ -2115,12 +3429,113 @@ export class LocalFinanceService {
       }, new Map()).values(),
     ).filter((amount) => amount > 0);
     const activeSpendDays = spendingByDate.length;
+    const payrollFlow = hasPayroll
+      ? {
+          source: "payroll-import",
+          statementCount: payrollStatements.length,
+          employers: Array.from(new Set(payrollStatements.map((row) => row.employer))),
+          grossPay: roundMoney(
+            payrollStatements.reduce((sum, row) => sum + numberFrom(row.total_earnings), 0),
+          ),
+          basePay: roundMoney(
+            payrollStatements.reduce((sum, row) => sum + numberFrom(row.base_salary), 0),
+          ),
+          stockAwardIncome: roundMoney(
+            payrollStatements.reduce((sum, row) => sum + numberFrom(row.stock_award_income), 0),
+          ),
+          otherEarnings: roundMoney(
+            payrollStatements.reduce((sum, row) => sum + numberFrom(row.other_earnings), 0),
+          ),
+          federalTaxableWages: roundMoney(
+            payrollStatements.reduce((sum, row) => sum + numberFrom(row.federal_taxable_wages), 0),
+          ),
+          taxes: roundMoney(
+            payrollStatements.reduce((sum, row) => sum + numberFrom(row.total_taxes), 0),
+          ),
+          federalIncomeTax: roundMoney(
+            payrollStatements.reduce((sum, row) => sum + numberFrom(row.federal_income_tax), 0),
+          ),
+          socialSecurityTax: roundMoney(
+            payrollStatements.reduce((sum, row) => sum + numberFrom(row.social_security_tax), 0),
+          ),
+          medicareTax: roundMoney(
+            payrollStatements.reduce((sum, row) => sum + numberFrom(row.medicare_tax), 0),
+          ),
+          stateAndLocalTax: roundMoney(
+            payrollStatements.reduce((sum, row) => sum + numberFrom(row.wa_cares_tax), 0),
+          ),
+          employeeBenefits: roundMoney(
+            payrollStatements.reduce((sum, row) => sum + numberFrom(row.employee_life_insurance), 0),
+          ),
+          employeeDirectInvestments: roundMoney(payrollEmployeeInvestments),
+          retirementPretax: roundMoney(
+            payrollStatements.reduce((sum, row) => sum + numberFrom(row.retirement_401k_pretax), 0),
+          ),
+          retirementRoth: roundMoney(
+            payrollStatements.reduce((sum, row) => sum + numberFrom(row.retirement_401k_roth), 0),
+          ),
+          hsaEmployee: roundMoney(
+            payrollStatements.reduce((sum, row) => sum + numberFrom(row.hsa_employee_contribution), 0),
+          ),
+          espp: roundMoney(
+            payrollStatements.reduce((sum, row) => sum + numberFrom(row.espp_contribution), 0),
+          ),
+          employerDirectInvestments: roundMoney(payrollEmployerInvestments),
+          employer401kMatch: roundMoney(
+            payrollStatements.reduce((sum, row) => sum + numberFrom(row.employer_401k_match), 0),
+          ),
+          employerHsa: roundMoney(
+            payrollStatements.reduce((sum, row) => sum + numberFrom(row.employer_hsa_contribution), 0),
+          ),
+          stockAwardNetValue: roundMoney(payrollStockAwards),
+          netPay: roundMoney(payrollNetPay),
+          matchedNetPayCount: payrollStatements.filter((row) =>
+            payrollData.matchByStatementId.has(row.id),
+          ).length,
+          unmatchedNetPayCount: payrollStatements.filter((row) =>
+            !payrollData.matchByStatementId.has(row.id),
+          ).length,
+          matchedDepositCount: payrollStatements.reduce(
+            (sum, row) => sum + (payrollData.matchByStatementId.get(row.id)?.length || 0),
+            0,
+          ),
+          wealthReceived: roundMoney(
+            payrollStatements.reduce((sum, row) => sum + numberFrom(row.wealth_received), 0),
+          ),
+          reconciliationDifference: roundMoney(
+            payrollStatements.reduce(
+              (sum, row) => sum + numberFrom(row.paystub_reconciliation_difference),
+              0,
+            ),
+          ),
+        }
+      : null;
     return {
       month: monthKey(currentMonth),
       periodLabel: formatDate(currentMonth, { month: "long", year: "numeric" }),
       externalIncome: Math.round(income * 100) / 100,
       actualSpending: Math.round(spending * 100) / 100,
       netRetained: Math.round((income - spending) * 100) / 100,
+      cashRetained: Math.round((income - spending - detectedInvestments) * 100) / 100,
+      wealthAdded:
+        Math.round((income - spending + directPayrollInvestments) * 100) / 100,
+      investmentContributions: Math.round(investmentContributions * 100) / 100,
+      directPayrollInvestments: Math.round(directPayrollInvestments * 100) / 100,
+      cashFundedInvestments: Math.round(detectedInvestments * 100) / 100,
+      detectedInvestmentContributions: Math.round(detectedInvestments * 100) / 100,
+      estimatedInvestmentContributions: Math.round(numberFrom(snapshotEstimate.total) * 100) / 100,
+      investmentContributionSource:
+        hasPayroll && detectedInvestments > 0
+          ? "mixed"
+          : hasPayroll
+            ? "payroll"
+            : detectedInvestments > 0
+              ? "transactions"
+              : numberFrom(snapshotEstimate.total) > 0
+                ? "snapshot-estimate"
+                : "none",
+      investmentDestinations,
+      payroll: payrollFlow,
       internalTransfers: Math.round(internalTransfers * 100) / 100,
       matchedTransferCount: Math.floor(matchedRows.length / 2),
       reviewTransferCount: reviewRows.length,
@@ -2175,15 +3590,150 @@ export class LocalFinanceService {
         ORDER BY h.value DESC
       `)
       .all();
-    const total = rows.reduce((sum, row) => sum + numberFrom(row.value), 0);
+    const total = rows.reduce(
+      (sum, row) => sum + Math.max(numberFrom(row.value), 0),
+      0,
+    );
     return rows.map((row) => ({
+      id: row.id,
       symbol: row.symbol,
       name: row.name,
       account: `${row.institution_name} ${row.account_name}`,
       value: numberFrom(row.value),
-      allocation: total > 0 ? (numberFrom(row.value) / total) * 100 : 0,
+      allocation:
+        total > 0 ? (Math.max(numberFrom(row.value), 0) / total) * 100 : 0,
       gain: numberFrom(row.gain),
+      totalGain:
+        row.total_gain == null
+          ? row.cost_basis == null
+            ? null
+            : numberFrom(row.value) - numberFrom(row.cost_basis)
+          : numberFrom(row.total_gain),
+      quantity: row.quantity == null ? null : numberFrom(row.quantity),
+      price: row.price == null ? null : numberFrom(row.price),
+      costBasis: row.cost_basis == null ? null : numberFrom(row.cost_basis),
+      asOfDate: row.as_of_date ?? null,
+      positionType: row.position_type || "security",
+      source: row.source || "plaid",
     }));
+  }
+
+  buildPortfolioSnapshot() {
+    const accountRows = this.db
+      .prepare(`
+        SELECT
+          a.id,
+          a.name,
+          a.mask,
+          a.subtype,
+          a.current_balance,
+          i.name AS institution_name,
+          COUNT(h.id) AS holding_count,
+          COALESCE(SUM(h.value), 0) AS holdings_value,
+          SUM(h.cost_basis) AS cost_basis,
+          SUM(h.total_gain) AS total_gain,
+          MAX(h.as_of_date) AS as_of_date
+        FROM accounts a
+        JOIN institutions i ON i.id = a.institution_id
+        LEFT JOIN holdings h ON h.account_id = a.id
+        WHERE lower(a.type) = 'investment'
+        GROUP BY a.id, a.name, a.mask, a.subtype, a.current_balance, i.name
+        ORDER BY a.current_balance DESC
+      `)
+      .all();
+    const totalValue = accountRows.reduce(
+      (sum, row) => sum + numberFrom(row.current_balance),
+      0,
+    );
+    const holdingsValue = accountRows.reduce(
+      (sum, row) => sum + numberFrom(row.holdings_value),
+      0,
+    );
+    const costBasis = accountRows.reduce(
+      (sum, row) => sum + numberFrom(row.cost_basis),
+      0,
+    );
+    const totalGain = accountRows.reduce(
+      (sum, row) => sum + numberFrom(row.total_gain),
+      0,
+    );
+
+    const snapshotRows = this.db
+      .prepare(`
+        SELECT
+          s.account_id,
+          s.snapshot_date,
+          s.current_balance
+        FROM balance_snapshots s
+        JOIN accounts a ON a.id = s.account_id
+        WHERE lower(a.type) = 'investment'
+        ORDER BY s.snapshot_date, s.recorded_at
+      `)
+      .all();
+    const rowsByDate = new Map();
+    for (const row of snapshotRows) {
+      if (!rowsByDate.has(row.snapshot_date)) rowsByDate.set(row.snapshot_date, []);
+      rowsByDate.get(row.snapshot_date).push(row);
+    }
+    const latestBalances = new Map();
+    const history = Array.from(rowsByDate.entries())
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([date, rows]) => {
+        for (const row of rows) {
+          latestBalances.set(row.account_id, numberFrom(row.current_balance));
+        }
+        return {
+          date,
+          label: formatDate(date, { month: "short", year: "numeric" }),
+          value:
+            Math.round(
+              Array.from(latestBalances.values()).reduce((sum, value) => sum + value, 0) *
+                100,
+            ) / 100,
+        };
+      });
+    const previousValue = history.length > 1 ? history.at(-2).value : null;
+    const asOfDate = accountRows
+      .map((row) => row.as_of_date)
+      .filter(Boolean)
+      .sort()
+      .at(-1) ?? history.at(-1)?.date ?? null;
+
+    return {
+      asOfDate,
+      totalValue: Math.round(totalValue * 100) / 100,
+      holdingsValue: Math.round(holdingsValue * 100) / 100,
+      reconciliation: Math.round((totalValue - holdingsValue) * 100) / 100,
+      costBasis: Math.round(costBasis * 100) / 100,
+      totalGain: Math.round(totalGain * 100) / 100,
+      gainPercent: costBasis > 0 ? (totalGain / costBasis) * 100 : 0,
+      accountCount: accountRows.length,
+      holdingCount: accountRows.reduce(
+        (sum, row) => sum + Number(row.holding_count || 0),
+        0,
+      ),
+      changeSincePriorSnapshot:
+        previousValue == null
+          ? null
+          : Math.round((totalValue - previousValue) * 100) / 100,
+      accounts: accountRows.map((row) => ({
+        id: row.id,
+        institution: row.institution_name,
+        name: row.name,
+        mask: row.mask || "—",
+        type: accountType({ type: "investment", subtype: row.subtype }),
+        balance: numberFrom(row.current_balance),
+        holdingsValue: numberFrom(row.holdings_value),
+        holdingCount: Number(row.holding_count || 0),
+        costBasis: row.cost_basis == null ? null : numberFrom(row.cost_basis),
+        totalGain: row.total_gain == null ? null : numberFrom(row.total_gain),
+        asOfDate: row.as_of_date ?? null,
+        allocation: totalValue > 0
+          ? (numberFrom(row.current_balance) / totalValue) * 100
+          : 0,
+      })),
+      history,
+    };
   }
 
   buildCashForecast(today, cash, cashFlow, subscriptions) {
@@ -2436,39 +3986,50 @@ export class LocalFinanceService {
       .filter(isLoan)
       .reduce((sum, row) => sum + numberFrom(row.current_balance), 0);
     const netWorth = cash + investments - creditCards - loans;
-    const income = current
-      .filter(isIncome)
-      .reduce((sum, row) => sum + numberFrom(row.amount), 0);
-    const spending = Math.abs(
-      current
-        .filter(isSpending)
-        .reduce((sum, row) => sum + numberFrom(row.amount), 0),
-    );
-    const previousIncome = previous
-      .filter(isIncome)
-      .reduce((sum, row) => sum + numberFrom(row.amount), 0);
-    const previousSpending = Math.abs(
-      previous
-        .filter(isSpending)
-        .reduce((sum, row) => sum + numberFrom(row.amount), 0),
-    );
 
     const netWorthInternal = this.buildNetWorthHistory(accounts, today);
     const prior = netWorthInternal.at(-2) ?? netWorthInternal.at(-1);
-    const cashFlow = this.buildCashFlow(transactions, currentMonth);
-    const earliestMonth = transactions.length
+    const snapshotInvestmentFlows = this.buildSnapshotInvestmentFlows();
+    const payrollContext = this.buildPayrollContext(transactions);
+    const earliestTransactionMonth = transactions.length
       ? startOfMonth(parseDate(transactions.at(-1).date))
       : addMonths(currentMonth, -5);
-    const historyStart = earliestMonth;
+    const earliestSnapshotFlowMonth = Object.keys(snapshotInvestmentFlows).sort()[0];
+    const earliestSnapshotMonth = earliestSnapshotFlowMonth
+      ? parseDate(`${earliestSnapshotFlowMonth}-01`)
+      : earliestTransactionMonth;
+    const earliestPayrollMonth = payrollContext.statements.length
+      ? parseDate(`${payrollContext.statements[0].pay_date.slice(0, 7)}-01`)
+      : earliestTransactionMonth;
+    const historyStart = [earliestTransactionMonth, earliestSnapshotMonth, earliestPayrollMonth]
+      .sort((left, right) => left.getTime() - right.getTime())[0];
     const historyLength = Math.max(
       1,
       (currentMonth.getUTCFullYear() - historyStart.getUTCFullYear()) * 12 +
         currentMonth.getUTCMonth() - historyStart.getUTCMonth() + 1,
     );
     const moneyFlowHistory = Array.from({ length: historyLength }, (_, offset) =>
-      this.buildMoneyFlow(transactions, addMonths(historyStart, offset)),
+      this.buildMoneyFlow(
+        transactions,
+        addMonths(historyStart, offset),
+        snapshotInvestmentFlows,
+        payrollContext,
+      ),
     ).reverse();
     const moneyFlow = moneyFlowHistory[0];
+    const previousMoneyFlow = moneyFlowHistory[1];
+    const income = moneyFlow.externalIncome;
+    const spending = moneyFlow.actualSpending;
+    const previousIncome = previousMoneyFlow?.externalIncome ?? 0;
+    const previousSpending = previousMoneyFlow?.actualSpending ?? 0;
+    const cashFlow = moneyFlowHistory
+      .slice(0, 6)
+      .reverse()
+      .map((flow) => ({
+        month: formatDate(`${flow.month}-01`, { month: "short" }),
+        income: flow.externalIncome,
+        spending: flow.actualSpending,
+      }));
     const categories = Array.from(
       current
         .filter(isSpending)
@@ -2488,6 +4049,7 @@ export class LocalFinanceService {
     ).sort((a, b) => b.amount - a.amount);
     const subscriptions = this.buildSubscriptions();
     const holdings = this.buildHoldings();
+    const portfolioSnapshot = this.buildPortfolioSnapshot();
     const cashForecast = this.buildCashForecast(
       today,
       cash,
@@ -2577,11 +4139,14 @@ export class LocalFinanceService {
             : numberFrom(row.available_balance),
         creditLimit:
           row.credit_limit == null ? null : numberFrom(row.credit_limit),
+        source: row.institution_source === "manual" ? "manual" : "plaid",
         lastSync:
           formatTimestamp(row.last_synced_at, this.timeZone) || "Not synced",
       })),
       subscriptions,
       holdings,
+      portfolioSnapshot,
+      payroll: this.getPayrollSummary(),
       insights: this.buildInsights(
         current,
         previous,
@@ -2632,8 +4197,14 @@ export class LocalFinanceService {
     }
 
     const transactions = this.reconcileTransfers(this.getTransactionRows());
+    const payrollContext = this.buildPayrollContext(transactions);
     const periodRows = transactions.filter((row) => row.date.slice(0, 7) === month);
-    const flow = this.buildMoneyFlow(transactions, parseDate(`${month}-01`));
+    const flow = this.buildMoneyFlow(
+      transactions,
+      parseDate(`${month}-01`),
+      this.buildSnapshotInvestmentFlows(),
+      payrollContext,
+    );
     const days = Array.from(
       periodRows.reduce((groups, row) => {
         const current = groups.get(row.date) ?? {
@@ -2894,6 +4465,30 @@ async function routeRequest(service, request, response) {
   if (method === "POST" && url.pathname === "/api/manual/import") {
     const body = await readJsonBody(request);
     return jsonResponse(response, 200, service.importManualTransactions(body));
+  }
+  if (method === "POST" && url.pathname === "/api/manual/holdings/import") {
+    const body = await readJsonBody(request);
+    return jsonResponse(response, 200, service.importManualHoldings(body));
+  }
+  if (method === "POST" && url.pathname === "/api/manual/payroll/import") {
+    const body = await readJsonBody(request);
+    return jsonResponse(response, 200, service.importPayrollStatements(body));
+  }
+  const payrollImportMatch = url.pathname.match(/^\/api\/manual\/payroll\/imports\/([^/]+)$/);
+  if (method === "DELETE" && payrollImportMatch) {
+    return jsonResponse(
+      response,
+      200,
+      service.deletePayrollImport(decodeURIComponent(payrollImportMatch[1])),
+    );
+  }
+  const manualAccountMatch = url.pathname.match(/^\/api\/manual\/accounts\/([^/]+)$/);
+  if (method === "DELETE" && manualAccountMatch) {
+    return jsonResponse(
+      response,
+      200,
+      service.deleteManualAccount(decodeURIComponent(manualAccountMatch[1])),
+    );
   }
   return jsonResponse(response, 404, {
     title: "Finance OS endpoint not found.",

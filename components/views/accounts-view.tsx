@@ -1,14 +1,28 @@
 "use client";
 
-import { Building2, CreditCard, FileUp, Landmark, RefreshCw, TrendingUp } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  Building2,
+  CreditCard,
+  FileUp,
+  Landmark,
+  RefreshCw,
+  Trash2,
+  TrendingUp,
+} from "lucide-react";
 import { useSearchParams } from "next/navigation";
 import { useState } from "react";
 import { FinanceShell } from "@/components/finance-shell";
 import { ManualCsvImport } from "@/components/manual-csv-import";
+import { ManualHoldingsImport } from "@/components/manual-holdings-import";
 import { PlaidConnectButton } from "@/components/plaid-connect-button";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { useFinanceData } from "@/lib/use-finance-data";
+import {
+  financeApiBase,
+  invalidateAllFinanceData,
+  useFinanceData,
+} from "@/lib/use-finance-data";
 import { cn, formatCurrency } from "@/lib/utils";
 
 const accountTypeIcon = (type: string) =>
@@ -16,11 +30,43 @@ const accountTypeIcon = (type: string) =>
 
 export function AccountsView() {
   const searchParams = useSearchParams();
-  const { data, refetch } = useFinanceData();
+  const queryClient = useQueryClient();
+  const { data } = useFinanceData();
   const [showManualImport, setShowManualImport] = useState(
-    searchParams.get("add") === "manual",
+    ["manual", "holdings"].includes(searchParams.get("add") || ""),
   );
+  const [manualMode, setManualMode] = useState<"transactions" | "holdings">(
+    searchParams.get("add") === "holdings" ? "holdings" : "transactions",
+  );
+  const [deletingAccount, setDeletingAccount] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const institutions = Array.from(new Set(data.accounts.map((account) => account.institution)));
+
+  async function refreshFinanceData() {
+    await invalidateAllFinanceData(queryClient);
+  }
+
+  async function deleteManualAccount(accountId: string, accountName: string) {
+    const confirmed = window.confirm(
+      `Delete ${accountName}? This removes its manually imported transactions, holdings, and snapshots from this local Finance OS vault. Plaid accounts are never affected.`,
+    );
+    if (!confirmed) return;
+    setDeletingAccount(accountId);
+    setDeleteError(null);
+    try {
+      const response = await fetch(
+        `${financeApiBase}/api/manual/accounts/${encodeURIComponent(accountId)}`,
+        { method: "DELETE", headers: { Accept: "application/json" } },
+      );
+      const body = (await response.json()) as { title?: string };
+      if (!response.ok) throw new Error(body.title || "The manual account could not be deleted.");
+      await refreshFinanceData();
+    } catch (error) {
+      setDeleteError(error instanceof Error ? error.message : "The manual account could not be deleted.");
+    } finally {
+      setDeletingAccount(null);
+    }
+  }
 
   return (
     <FinanceShell title="Accounts" description="Every connected account, balance, and sync status in one place.">
@@ -58,7 +104,35 @@ export function AccountsView() {
       </Card>
 
       {showManualImport ? (
-        <ManualCsvImport onImported={async () => { await refetch(); }} />
+        <>
+          <Card className="mt-4 flex flex-wrap gap-2 p-2">
+            <Button
+              variant={manualMode === "transactions" ? "default" : "outline"}
+              size="sm"
+              onClick={() => setManualMode("transactions")}
+            >
+              Bank transactions
+            </Button>
+            <Button
+              variant={manualMode === "holdings" ? "default" : "outline"}
+              size="sm"
+              onClick={() => setManualMode("holdings")}
+            >
+              Investment holdings snapshot
+            </Button>
+          </Card>
+          {manualMode === "transactions" ? (
+            <ManualCsvImport onImported={refreshFinanceData} />
+          ) : (
+            <ManualHoldingsImport onImported={refreshFinanceData} />
+          )}
+        </>
+      ) : null}
+
+      {deleteError ? (
+        <div className="mt-4 rounded-lg bg-[#fff2e7] px-4 py-3 text-xs font-medium text-[#9a5b24]">
+          {deleteError}
+        </div>
       ) : null}
 
       <div className="mt-5 space-y-5">
@@ -95,6 +169,18 @@ export function AccountsView() {
                       <p className={cn("mt-4 text-3xl font-bold", debt && "text-[#c84c58]")}>
                         {formatCurrency(account.balance)}
                       </p>
+                      {account.source === "manual" ? (
+                        <Button
+                          className="mt-4 w-full"
+                          variant="outline"
+                          size="sm"
+                          disabled={deletingAccount === account.id}
+                          onClick={() => void deleteManualAccount(account.id, account.name)}
+                        >
+                          <Trash2 className="size-4" />
+                          {deletingAccount === account.id ? "Deleting…" : "Delete local account"}
+                        </Button>
+                      ) : null}
                       {debt && account.creditLimit ? (
                         <div className="mt-3">
                           <div className="flex items-center justify-between text-[11px] text-[#7d8894]">
