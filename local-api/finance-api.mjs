@@ -28,11 +28,23 @@ const CATEGORY_COLORS = {
   Other: "#87939f",
 };
 
+const INCOME_COLORS = [
+  "#3f8587",
+  "#57a0a1",
+  "#78b8b7",
+  "#2d6f9f",
+  "#6f8fa6",
+  "#8aa7b5",
+];
+
 const PLAID_HOSTS = {
   sandbox: "https://sandbox.plaid.com",
   development: "https://development.plaid.com",
   production: "https://production.plaid.com",
 };
+
+const REAL_DATA_ACKNOWLEDGEMENT = "I_UNDERSTAND";
+const MAX_TRANSACTION_HISTORY_DAYS = 730;
 
 class FinanceApiError extends Error {
   constructor(status, message) {
@@ -55,6 +67,23 @@ function booleanFrom(value, fallback = false) {
 function localPath(root, configuredPath, fallback) {
   const selected = configuredPath || fallback;
   return isAbsolute(selected) ? selected : resolve(root, selected);
+}
+
+function connectionModeFrom(env) {
+  const selected = String(env.FINANCE_OS_DATA_MODE || "").toLowerCase();
+  if (["real", "live", "production"].includes(selected)) return "real";
+  if (["sandbox", "test"].includes(selected)) return "sandbox";
+  return String(env.PLAID_ENVIRONMENT || "sandbox").toLowerCase() === "production"
+    ? "real"
+    : "sandbox";
+}
+
+function inclusiveDateSpan(start, end) {
+  if (!start || !end) return 0;
+  return Math.max(
+    1,
+    Math.floor((parseDate(end).getTime() - parseDate(start).getTime()) / 86_400_000) + 1,
+  );
 }
 
 function isoDate(date) {
@@ -272,19 +301,31 @@ export class LocalFinanceService {
     this.now = options.now ?? (() => new Date());
     this.root = options.root ?? process.cwd();
     this.timeZone = this.env.FINANCE_OS_TIME_ZONE || "America/Los_Angeles";
+    this.connectionMode = connectionModeFrom(this.env);
+    const realDataMode = this.connectionMode === "real";
     this.databasePath =
       options.databasePath ??
       localPath(
         this.root,
-        this.env.FINANCE_OS_DATABASE_PATH,
-        ".finance-os/finance-os.db",
+        realDataMode
+          ? this.env.FINANCE_OS_REAL_DATABASE_PATH
+          : this.env.FINANCE_OS_SANDBOX_DATABASE_PATH ||
+              this.env.FINANCE_OS_DATABASE_PATH,
+        realDataMode
+          ? ".finance-os/real/finance-os.db"
+          : ".finance-os/finance-os.db",
       );
     this.keyPath =
       options.keyPath ??
       localPath(
         this.root,
-        this.env.FINANCE_OS_ENCRYPTION_KEY_PATH,
-        ".finance-os/token.key",
+        realDataMode
+          ? this.env.FINANCE_OS_REAL_ENCRYPTION_KEY_PATH
+          : this.env.FINANCE_OS_SANDBOX_ENCRYPTION_KEY_PATH ||
+              this.env.FINANCE_OS_ENCRYPTION_KEY_PATH,
+        realDataMode
+          ? ".finance-os/real/token.key"
+          : ".finance-os/token.key",
       );
 
     if (this.databasePath !== ":memory:") {
@@ -298,14 +339,56 @@ export class LocalFinanceService {
   }
 
   get plaidEnvironment() {
-    const selected = String(this.env.PLAID_ENVIRONMENT || "sandbox").toLowerCase();
-    return PLAID_HOSTS[selected] ? selected : "sandbox";
+    return this.connectionMode === "real" ? "production" : "sandbox";
+  }
+
+  get plaidSecret() {
+    if (this.connectionMode === "real") {
+      return String(
+        this.env.PLAID_PRODUCTION_SECRET ||
+          (String(this.env.PLAID_ENVIRONMENT || "").toLowerCase() === "production"
+            ? this.env.PLAID_SECRET
+            : "") ||
+          "",
+      ).trim();
+    }
+    return String(
+      this.env.PLAID_SANDBOX_SECRET || this.env.PLAID_SECRET || "",
+    ).trim();
+  }
+
+  get plaidRedirectUri() {
+    return String(this.env.PLAID_REDIRECT_URI || "").trim();
+  }
+
+  get transactionHistoryDays() {
+    return Math.min(
+      MAX_TRANSACTION_HISTORY_DAYS,
+      Math.max(
+        30,
+        Math.round(
+          numberFrom(
+            this.env.FINANCE_OS_TRANSACTION_HISTORY_DAYS,
+            MAX_TRANSACTION_HISTORY_DAYS,
+          ),
+        ),
+      ),
+    );
+  }
+
+  get realDataAcknowledged() {
+    return (
+      this.connectionMode !== "real" ||
+      String(this.env.FINANCE_OS_REAL_DATA_ACK || "").trim() ===
+        REAL_DATA_ACKNOWLEDGEMENT
+    );
   }
 
   get plaidConfigured() {
     return Boolean(
       String(this.env.PLAID_CLIENT_ID || "").trim() &&
-        String(this.env.PLAID_SECRET || "").trim(),
+        this.plaidSecret &&
+        this.realDataAcknowledged,
     );
   }
 
@@ -346,6 +429,7 @@ export class LocalFinanceService {
         plaid_institution_id TEXT,
         name TEXT NOT NULL,
         encrypted_access_token TEXT NOT NULL,
+        requested_history_days INTEGER,
         transactions_cursor TEXT,
         last_synced_at TEXT,
         created_at TEXT NOT NULL
@@ -424,6 +508,11 @@ export class LocalFinanceService {
         error TEXT
       );
 
+      CREATE TABLE IF NOT EXISTS local_metadata (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
       CREATE INDEX IF NOT EXISTS ix_accounts_institution
         ON accounts(institution_id);
       CREATE INDEX IF NOT EXISTS ix_transactions_account_date
@@ -435,6 +524,35 @@ export class LocalFinanceService {
       CREATE INDEX IF NOT EXISTS ix_sync_history_completed
         ON sync_history(completed_at DESC);
     `);
+
+    const institutionColumns = new Set(
+      this.db
+        .prepare("PRAGMA table_info(institutions)")
+        .all()
+        .map((column) => column.name),
+    );
+    if (!institutionColumns.has("requested_history_days")) {
+      this.db.exec(
+        "ALTER TABLE institutions ADD COLUMN requested_history_days INTEGER",
+      );
+    }
+
+    const storedMode = this.db
+      .prepare("SELECT value FROM local_metadata WHERE key = 'connection_mode'")
+      .get()?.value;
+    if (storedMode && storedMode !== this.connectionMode) {
+      this.db.close();
+      throw new Error(
+        `This database belongs to Finance OS ${storedMode} mode and cannot be opened in ${this.connectionMode} mode.`,
+      );
+    }
+    this.db
+      .prepare(`
+        INSERT INTO local_metadata (key, value)
+        VALUES ('connection_mode', ?)
+        ON CONFLICT(key) DO NOTHING
+      `)
+      .run(this.connectionMode);
   }
 
   encryptToken(value) {
@@ -472,9 +590,13 @@ export class LocalFinanceService {
 
   async plaidPost(path, payload) {
     if (!this.plaidConfigured) {
+      const message =
+        this.connectionMode === "real" && !this.realDataAcknowledged
+          ? `Real-data mode is locked. Set FINANCE_OS_REAL_DATA_ACK=${REAL_DATA_ACKNOWLEDGEMENT} after reviewing the local security checklist.`
+          : `Plaid ${this.plaidEnvironment} credentials are not configured in .env.local.`;
       throw new FinanceApiError(
         503,
-        "Plaid credentials are not configured in .env.local.",
+        message,
       );
     }
 
@@ -492,11 +614,11 @@ export class LocalFinanceService {
         body: JSON.stringify({
           ...payload,
           client_id: this.env.PLAID_CLIENT_ID,
-          secret: this.env.PLAID_SECRET,
+          secret: this.plaidSecret,
         }),
         signal: controller.signal,
       });
-    } catch {
+    } catch (error) {
       if (error?.name === "AbortError") {
         throw new FinanceApiError(504, "Plaid took too long to respond.");
       }
@@ -523,23 +645,28 @@ export class LocalFinanceService {
   }
 
   async createLinkToken() {
-    const historyDays = Math.min(
-      730,
-      Math.max(30, numberFrom(this.env.FINANCE_OS_TRANSACTION_HISTORY_DAYS, 730)),
-    );
-    const response = await this.plaidPost("/link/token/create", {
+    const payload = {
       user: { client_user_id: "finance-os-local-user" },
       client_name: "Finance OS",
       products: ["transactions"],
       optional_products: ["investments"],
-      transactions: { days_requested: historyDays },
+      transactions: { days_requested: this.transactionHistoryDays },
       country_codes: ["US"],
       language: "en",
-    });
+    };
+    if (this.plaidRedirectUri) {
+      payload.redirect_uri = this.plaidRedirectUri;
+    }
+    const response = await this.plaidPost("/link/token/create", payload);
     if (!response.link_token) {
       throw new FinanceApiError(502, "Plaid did not return a Link token.");
     }
-    return { linkToken: response.link_token };
+    return {
+      linkToken: response.link_token,
+      connectionMode: this.connectionMode,
+      oauthConfigured: Boolean(this.plaidRedirectUri),
+      requestedHistoryDays: this.transactionHistoryDays,
+    };
   }
 
   async exchangePublicToken(publicToken) {
@@ -577,12 +704,13 @@ export class LocalFinanceService {
       .prepare(`
         INSERT INTO institutions (
           id, plaid_item_id, plaid_institution_id, name,
-          encrypted_access_token, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?)
+          encrypted_access_token, requested_history_days, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(plaid_item_id) DO UPDATE SET
           plaid_institution_id = excluded.plaid_institution_id,
           name = excluded.name,
-          encrypted_access_token = excluded.encrypted_access_token
+          encrypted_access_token = excluded.encrypted_access_token,
+          requested_history_days = excluded.requested_history_days
       `)
       .run(
         id,
@@ -590,13 +718,14 @@ export class LocalFinanceService {
         institutionId,
         institutionName,
         this.encryptToken(exchange.access_token),
+        this.transactionHistoryDays,
         createdAt,
       );
 
     const result = await this.syncInstitution(id);
     // Plaid prepares initial transaction history asynchronously. Re-check in the
     // background so a newly linked Item does not remain balance-only locally.
-    for (const delay of [15_000, 60_000]) {
+    for (const delay of [15_000, 60_000, 180_000, 300_000]) {
       const timer = setTimeout(() => {
         void this.syncInstitution(id).catch((error) =>
           console.error("[Finance OS] Historical transaction catch-up failed:", error?.message || error),
@@ -981,6 +1110,86 @@ export class LocalFinanceService {
     return result;
   }
 
+  getDataCoverage() {
+    const transactionSummary = this.db
+      .prepare(`
+        SELECT
+          COUNT(*) AS stored_transactions,
+          SUM(CASE WHEN pending = 0 THEN 1 ELSE 0 END) AS posted_transactions,
+          SUM(CASE WHEN pending = 1 THEN 1 ELSE 0 END) AS pending_transactions,
+          MIN(date) AS oldest_transaction_date,
+          MAX(date) AS newest_transaction_date,
+          COUNT(DISTINCT substr(date, 1, 7)) AS calendar_months
+        FROM transactions
+      `)
+      .get();
+    const snapshotSummary = this.db
+      .prepare(`
+        SELECT
+          COUNT(*) AS snapshot_count,
+          MIN(snapshot_date) AS oldest_snapshot_date,
+          MAX(snapshot_date) AS newest_snapshot_date,
+          COUNT(DISTINCT snapshot_date) AS snapshot_days
+        FROM balance_snapshots
+      `)
+      .get();
+    const institutions = this.db
+      .prepare(`
+        SELECT
+          i.id,
+          i.name,
+          i.requested_history_days,
+          COUNT(DISTINCT a.id) AS account_count,
+          COUNT(t.id) AS transaction_count,
+          MIN(t.date) AS oldest_transaction_date,
+          MAX(t.date) AS newest_transaction_date,
+          COUNT(DISTINCT substr(t.date, 1, 7)) AS calendar_months
+        FROM institutions i
+        LEFT JOIN accounts a ON a.institution_id = i.id
+        LEFT JOIN transactions t ON t.account_id = a.id
+        GROUP BY i.id, i.name, i.requested_history_days
+        ORDER BY i.name
+      `)
+      .all()
+      .map((row) => ({
+        id: row.id,
+        institution: row.name,
+        accountCount: Number(row.account_count || 0),
+        transactionCount: Number(row.transaction_count || 0),
+        requestedHistoryDays:
+          row.requested_history_days == null
+            ? null
+            : Number(row.requested_history_days),
+        oldestTransactionDate: row.oldest_transaction_date || null,
+        newestTransactionDate: row.newest_transaction_date || null,
+        calendarSpanDays: inclusiveDateSpan(
+          row.oldest_transaction_date,
+          row.newest_transaction_date,
+        ),
+        calendarMonths: Number(row.calendar_months || 0),
+      }));
+
+    return {
+      configuredHistoryDays: this.transactionHistoryDays,
+      maximumHistoryDays: MAX_TRANSACTION_HISTORY_DAYS,
+      storedTransactions: Number(transactionSummary.stored_transactions || 0),
+      postedTransactions: Number(transactionSummary.posted_transactions || 0),
+      pendingTransactions: Number(transactionSummary.pending_transactions || 0),
+      oldestTransactionDate: transactionSummary.oldest_transaction_date || null,
+      newestTransactionDate: transactionSummary.newest_transaction_date || null,
+      calendarSpanDays: inclusiveDateSpan(
+        transactionSummary.oldest_transaction_date,
+        transactionSummary.newest_transaction_date,
+      ),
+      calendarMonths: Number(transactionSummary.calendar_months || 0),
+      balanceSnapshotCount: Number(snapshotSummary.snapshot_count || 0),
+      oldestBalanceSnapshotDate: snapshotSummary.oldest_snapshot_date || null,
+      newestBalanceSnapshotDate: snapshotSummary.newest_snapshot_date || null,
+      balanceSnapshotDays: Number(snapshotSummary.snapshot_days || 0),
+      institutions,
+    };
+  }
+
   getSetupStatus() {
     const connectedInstitutions = Number(
       this.db.prepare("SELECT COUNT(*) AS count FROM institutions").get().count,
@@ -1019,6 +1228,15 @@ export class LocalFinanceService {
       databaseReady: true,
       plaidConfigured: this.plaidConfigured,
       plaidEnvironment: this.plaidEnvironment,
+      connectionMode: this.connectionMode,
+      oauthConfigured: Boolean(this.plaidRedirectUri),
+      realDataAcknowledged: this.realDataAcknowledged,
+      storageProfile:
+        this.connectionMode === "real"
+          ? "Isolated real-data vault"
+          : "Isolated Sandbox vault",
+      configuredHistoryDays: this.transactionHistoryDays,
+      dataCoverage: this.getDataCoverage(),
       connectedInstitutions,
       connectedAccounts,
       successfulSyncs,
@@ -1054,7 +1272,6 @@ export class LocalFinanceService {
         JOIN accounts a ON a.id = t.account_id
         JOIN institutions i ON i.id = a.institution_id
         ORDER BY t.date DESC, t.updated_at DESC
-        LIMIT 5000
       `)
       .all();
   }
@@ -1103,7 +1320,6 @@ export class LocalFinanceService {
   }
 
   buildNetWorthHistory(accounts, today) {
-    const start = isoDate(addMonths(startOfMonth(today), -12));
     const snapshots = this.db
       .prepare(`
         SELECT
@@ -1112,10 +1328,9 @@ export class LocalFinanceService {
           a.subtype
         FROM balance_snapshots s
         JOIN accounts a ON a.id = s.account_id
-        WHERE s.snapshot_date >= ?
         ORDER BY s.snapshot_date, s.recorded_at
       `)
-      .all(start);
+      .all();
     const grouped = new Map();
     for (const snapshot of snapshots) {
       const key = snapshot.snapshot_date.slice(0, 7);
@@ -1220,6 +1435,34 @@ export class LocalFinanceService {
     const spending = Math.abs(
       periodRows.filter(isSpending).reduce((sum, row) => sum + numberFrom(row.amount), 0),
     );
+    const incomeSourceRows = Array.from(
+      periodRows.filter(isIncome).reduce((groups, row) => {
+        const name = String(row.merchant_name || row.name || "Detected income").trim();
+        const current = groups.get(name) ?? { amount: 0, transactionCount: 0 };
+        current.amount += numberFrom(row.amount);
+        current.transactionCount += 1;
+        groups.set(name, current);
+        return groups;
+      }, new Map()),
+      ([name, value]) => ({ name, ...value }),
+    ).sort((a, b) => b.amount - a.amount);
+    const primaryIncomeSources = incomeSourceRows.slice(0, 5);
+    const otherIncomeSources = incomeSourceRows.slice(5);
+    if (otherIncomeSources.length) {
+      primaryIncomeSources.push({
+        name: "Other income",
+        amount: otherIncomeSources.reduce((sum, source) => sum + source.amount, 0),
+        transactionCount: otherIncomeSources.reduce(
+          (sum, source) => sum + source.transactionCount,
+          0,
+        ),
+      });
+    }
+    const incomeSources = primaryIncomeSources.map((source, index) => ({
+      ...source,
+      amount: Math.round(source.amount * 100) / 100,
+      color: INCOME_COLORS[index % INCOME_COLORS.length],
+    }));
     const categories = Array.from(
       periodRows.filter(isSpending).reduce((groups, row) => {
         const name = humanizeCategory(row.category_primary);
@@ -1232,6 +1475,16 @@ export class LocalFinanceService {
         color: CATEGORY_COLORS[name] || CATEGORY_COLORS.Other,
       }),
     ).sort((a, b) => b.amount - a.amount);
+    const spendingByDate = Array.from(
+      periodRows.filter(isSpending).reduce((groups, row) => {
+        groups.set(
+          row.date,
+          (groups.get(row.date) ?? 0) + Math.abs(numberFrom(row.amount)),
+        );
+        return groups;
+      }, new Map()).values(),
+    ).filter((amount) => amount > 0);
+    const activeSpendDays = spendingByDate.length;
     return {
       month: monthKey(currentMonth),
       periodLabel: formatDate(currentMonth, { month: "long", year: "numeric" }),
@@ -1243,6 +1496,14 @@ export class LocalFinanceService {
       reviewTransferCount: reviewRows.length,
       classificationCoverage: Math.round(classificationCoverage * 10) / 10,
       transactionCount: periodRows.length,
+      activeSpendDays,
+      averageDailySpend: activeSpendDays
+        ? Math.round((spending / activeSpendDays) * 100) / 100
+        : 0,
+      largestSpendDay: spendingByDate.length
+        ? Math.round(Math.max(...spendingByDate) * 100) / 100
+        : 0,
+      incomeSources,
       categories,
     };
   }
@@ -1568,9 +1829,7 @@ export class LocalFinanceService {
     const earliestMonth = transactions.length
       ? startOfMonth(parseDate(transactions.at(-1).date))
       : addMonths(currentMonth, -5);
-    const historyStart = earliestMonth < addMonths(currentMonth, -23)
-      ? addMonths(currentMonth, -23)
-      : earliestMonth;
+    const historyStart = earliestMonth;
     const historyLength = Math.max(
       1,
       (currentMonth.getUTCFullYear() - historyStart.getUTCFullYear()) * 12 +
@@ -1723,7 +1982,69 @@ export class LocalFinanceService {
       amount: numberFrom(row.amount),
       pending: Boolean(row.pending),
       paymentChannel: row.payment_channel ?? null,
+      flowType: isTransfer(row)
+        ? "transfer"
+        : isIncome(row)
+          ? "income"
+          : isSpending(row)
+            ? "spending"
+            : "other",
     }));
+  }
+
+  getCalendarMonth(requestedMonth) {
+    const month = String(
+      requestedMonth || monthKey(startOfMonth(this.now())),
+    );
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+      throw new FinanceApiError(400, "Calendar month must use YYYY-MM format.");
+    }
+
+    const transactions = this.reconcileTransfers(this.getTransactionRows());
+    const periodRows = transactions.filter((row) => row.date.slice(0, 7) === month);
+    const flow = this.buildMoneyFlow(transactions, parseDate(`${month}-01`));
+    const days = Array.from(
+      periodRows.reduce((groups, row) => {
+        const current = groups.get(row.date) ?? {
+          date: row.date,
+          income: 0,
+          spending: 0,
+          internalTransfers: 0,
+          transactionCount: 0,
+          pendingCount: 0,
+          transferCount: 0,
+        };
+        current.transactionCount += 1;
+        if (row.pending) {
+          current.pendingCount += 1;
+        } else if (isIncome(row)) {
+          current.income += numberFrom(row.amount);
+        } else if (isSpending(row)) {
+          current.spending += Math.abs(numberFrom(row.amount));
+        }
+        if (!row.pending && isTransfer(row)) {
+          current.transferCount += 1;
+          if (row.reconciled_transfer) {
+            current.internalTransfers += Math.abs(numberFrom(row.amount)) / 2;
+          }
+        }
+        groups.set(row.date, current);
+        return groups;
+      }, new Map()).values(),
+      (day) => ({
+        ...day,
+        income: Math.round(day.income * 100) / 100,
+        spending: Math.round(day.spending * 100) / 100,
+        internalTransfers: Math.round(day.internalTransfers * 100) / 100,
+      }),
+    ).sort((a, b) => a.date.localeCompare(b.date));
+
+    return {
+      ...flow,
+      activeTransactionDays: days.length,
+      days,
+      transactions: this.formatTransactions(periodRows),
+    };
   }
 
   searchTransactions(url) {
@@ -1738,7 +2059,7 @@ export class LocalFinanceService {
       ? booleanFrom(url.searchParams.get("pending"))
       : null;
 
-    const rows = this.getTransactionRows().filter((row) => {
+    const rows = this.reconcileTransfers(this.getTransactionRows()).filter((row) => {
       const merchant = `${row.merchant_name || ""} ${row.name || ""} ${row.category_primary || ""}`.toLowerCase();
       const accountName = `${row.institution_name} ${row.account_name}`.toLowerCase();
       const amount = Math.abs(numberFrom(row.amount));
@@ -1754,7 +2075,7 @@ export class LocalFinanceService {
         (pending === null || Boolean(row.pending) === pending)
       );
     });
-    return this.formatTransactions(rows.slice(0, 5000));
+    return this.formatTransactions(rows);
   }
 
   startAutomaticSync() {
@@ -1879,6 +2200,9 @@ async function routeRequest(service, request, response) {
   if (method === "GET" && url.pathname === "/api/setup/status") {
     return jsonResponse(response, 200, service.getSetupStatus());
   }
+  if (method === "GET" && url.pathname === "/api/data/coverage") {
+    return jsonResponse(response, 200, service.getDataCoverage());
+  }
   if (method === "GET" && url.pathname === "/api/dashboard") {
     return jsonResponse(response, 200, service.getSnapshot());
   }
@@ -1887,6 +2211,13 @@ async function routeRequest(service, request, response) {
   }
   if (method === "GET" && url.pathname === "/api/transactions") {
     return jsonResponse(response, 200, service.searchTransactions(url));
+  }
+  if (method === "GET" && url.pathname === "/api/calendar") {
+    return jsonResponse(
+      response,
+      200,
+      service.getCalendarMonth(url.searchParams.get("month")),
+    );
   }
   if (method === "GET" && url.pathname === "/api/spending") {
     const snapshot = service.getSnapshot();

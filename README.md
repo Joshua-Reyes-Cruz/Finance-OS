@@ -147,6 +147,15 @@ After each Plaid connection, Finance OS:
 7. records an observed balance snapshot; and
 8. recalculates the dashboard, forecasts, insights, and projections.
 
+New Plaid Link sessions request the Transactions product maximum of 730 days.
+Open `http://127.0.0.1:3000/setup` after synchronization to compare that request
+with the transaction dates and counts actually returned by each institution.
+Plaid history is prepared asynchronously, so the app retries the initial import
+in the background and **Sync now** can be used again afterward. Existing Items
+created with a shorter request must be re-linked to request a longer window.
+Finance OS retains every transaction it receives; month and transaction views no
+longer impose a separate 24-month or 5,000-row history cap.
+
 Sync also runs when **Sync now** is selected and, while the local app is open,
 at the configured daily synchronization time.
 
@@ -154,6 +163,12 @@ at the configured daily synchronization time.
 
 - **Overview:** net worth, cash, investments, card debt, income, spending,
   net-worth growth, cash flow, forecast, categories, and recent transactions
+- **Money Flow:** a weighted Sankey from detected income sources through the
+  monthly pool into actual spending categories and retained cash, with internal
+  transfers reconciled separately from spending
+- **Money Calendar:** backend-calculated daily transaction activity from the
+  same reconciled SQLite rows as the monthly totals, complete month comparisons,
+  and editable plans for future months
 - **Accounts:** every institution and account with balances and sync times
 - **Transactions:** searchable, filterable activity across connected accounts
 - **Spending:** category and month-over-month charts
@@ -163,6 +178,7 @@ at the configured daily synchronization time.
 - **Insights:** deterministic observations grounded in local data
 - **Timeline:** transactions and sync events in chronological order
 - **Local setup:** safe readiness checks without displaying credential values
+  plus actual stored-history coverage for every institution
 
 ## Privacy and security boundary
 
@@ -185,8 +201,14 @@ cloud-synced or public folders without an intentional encrypted backup plan.
 
 - Real net-worth history begins with the first observed balance snapshot. The
   app does not invent historical investment values.
+- A 730-day Plaid request is a maximum request, not a guarantee that every
+  institution will return 730 days. The setup coverage report shows the actual
+  oldest and newest locally stored transaction dates.
 - Income is counted only when a positive transaction has income or payroll
   evidence. Transfers are excluded from income and spending.
+- Plaid bank transactions show net paycheck deposits, not gross pay. Payroll
+  taxes, benefits, and withholding require a future paystub or payroll source;
+  Finance OS does not estimate or invent those deductions.
 - Recurring charges and holdings depend on what the selected Plaid Item and
   products make available.
 - Cash forecasts are transparent baselines, not guarantees.

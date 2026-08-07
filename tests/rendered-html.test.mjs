@@ -76,3 +76,35 @@ test("renders the money flow control page", async () => {
   assert.match(html, /Every dollar in, every dollar out/i);
   assert.match(html, /Actual uses of money/i);
 });
+
+test("renders the money calendar and monthly ledger", async () => {
+  const workerUrl = new URL("../dist/server/index.js", import.meta.url);
+  workerUrl.searchParams.set("money-calendar", `${process.pid}-${Date.now()}`);
+  const { default: worker } = await import(workerUrl.href);
+  const response = await worker.fetch(
+    new Request("http://localhost/calendar", { headers: { accept: "text/html" } }),
+    { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } },
+    { waitUntil() {}, passThroughOnException() {} },
+  );
+  const html = await response.text();
+  assert.equal(response.status, 200);
+  assert.match(html, /Money Calendar/);
+  assert.match(html, /Month-by-month ledger/);
+  assert.match(html, /Every posted transaction by day/);
+});
+
+test("renders the local historical coverage audit", async () => {
+  const workerUrl = new URL("../dist/server/index.js", import.meta.url);
+  workerUrl.searchParams.set("coverage", `${process.pid}-${Date.now()}`);
+  const { default: worker } = await import(workerUrl.href);
+  const response = await worker.fetch(
+    new Request("http://localhost/setup", { headers: { accept: "text/html" } }),
+    { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } },
+    { waitUntil() {}, passThroughOnException() {} },
+  );
+  const html = await response.text();
+  assert.equal(response.status, 200);
+  assert.match(html, /Historical data coverage/);
+  assert.match(html, /Plaid maximum/);
+  assert.match(html, /Net-worth observations/);
+});

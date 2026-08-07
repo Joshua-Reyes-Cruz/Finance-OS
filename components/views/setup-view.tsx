@@ -37,6 +37,7 @@ export function SetupView() {
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const localMode = financeApiEnabled;
   const realMode = status?.connectionMode === "real";
+  const coverage = status?.dataCoverage;
 
   const checks = [
     {
@@ -149,7 +150,7 @@ export function SetupView() {
             </p>
             <p className="mt-2 text-xs leading-5 text-[#c3ced9]">
               {status?.plaidConfigured
-                ? `Plaid ${status.plaidEnvironment} credentials detected in the ${status.storageProfile.toLowerCase()}.`
+                ? `Plaid ${status.plaidEnvironment} credentials detected in the ${(status.storageProfile ?? "local vault").toLowerCase()}.`
                 : localMode
                   ? realMode
                     ? "Add your Plaid Production secret and acknowledge real-data mode in .env.local."
@@ -318,6 +319,81 @@ export function SetupView() {
         </Card>
       </div>
 
+      <Card className="mt-4 overflow-hidden p-0">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b bg-[#fbfcfa] px-5 py-4">
+          <div>
+            <h2 className="text-lg font-semibold">Historical data coverage</h2>
+            <p className="mt-1 max-w-2xl text-xs leading-5 text-[#74808d]">
+              This reports what is actually stored locally. A 730-day request is the target; each institution decides how much history it can return.
+            </p>
+          </div>
+          <span className="rounded-full bg-[#edf4ee] px-3 py-1.5 text-xs font-semibold text-[#168467]">
+            Requesting {coverage?.configuredHistoryDays ?? status?.configuredHistoryDays ?? 730} days · Plaid maximum
+          </span>
+        </div>
+
+        <div className="grid sm:grid-cols-2 xl:grid-cols-4">
+          <CoverageMetric
+            label="Transactions stored"
+            value={(coverage?.storedTransactions ?? 0).toLocaleString()}
+            detail={`${(coverage?.postedTransactions ?? 0).toLocaleString()} posted · ${(coverage?.pendingTransactions ?? 0).toLocaleString()} pending`}
+          />
+          <CoverageMetric
+            label="Oldest transaction"
+            value={formatCoverageDate(coverage?.oldestTransactionDate)}
+            detail={coverage?.newestTransactionDate ? `Newest: ${formatCoverageDate(coverage.newestTransactionDate)}` : "Waiting for transaction sync"}
+          />
+          <CoverageMetric
+            label="Transaction calendar span"
+            value={coverage?.calendarSpanDays ? `${coverage.calendarSpanDays.toLocaleString()} days` : "No history yet"}
+            detail={`${coverage?.calendarMonths ?? 0} distinct calendar months stored`}
+          />
+          <CoverageMetric
+            label="Net-worth observations"
+            value={`${coverage?.balanceSnapshotDays ?? 0} day${coverage?.balanceSnapshotDays === 1 ? "" : "s"}`}
+            detail={coverage?.oldestBalanceSnapshotDate ? `Observed since ${formatCoverageDate(coverage.oldestBalanceSnapshotDate)}` : "Begins with the first local balance sync"}
+          />
+        </div>
+
+        {coverage?.institutions.length ? (
+          <div className="border-t px-5 py-4">
+            <p className="text-[11px] font-semibold uppercase tracking-wide text-[#74808d]">
+              Coverage by institution
+            </p>
+            <div className="mt-3 divide-y rounded-xl border">
+              {coverage.institutions.map((institution) => (
+                <div key={institution.id} className="grid gap-2 px-4 py-3 text-sm sm:grid-cols-[1fr_auto_auto] sm:items-center sm:gap-6">
+                  <div>
+                    <p className="font-semibold text-[#10233f]">{institution.institution}</p>
+                    <p className="mt-0.5 text-xs text-[#74808d]">
+                      {institution.accountCount} account{institution.accountCount === 1 ? "" : "s"} · {institution.transactionCount.toLocaleString()} transactions
+                    </p>
+                  </div>
+                  <div className="text-xs text-[#526171] sm:text-right">
+                    <p className="font-semibold">{institution.calendarSpanDays ? `${institution.calendarSpanDays.toLocaleString()}-day span` : "No transactions yet"}</p>
+                    <p className="mt-0.5 text-[#7b8792]">{institution.oldestTransactionDate ? `${formatCoverageDate(institution.oldestTransactionDate)} – ${formatCoverageDate(institution.newestTransactionDate)}` : "Run Sync now after Plaid finishes preparing history"}</p>
+                  </div>
+                  <span className={cn(
+                    "w-fit rounded-full px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide sm:justify-self-end",
+                    institution.requestedHistoryDays === 730
+                      ? "bg-[#edf4ee] text-[#168467]"
+                      : "bg-[#fff4df] text-[#9a6225]",
+                  )}>
+                    {institution.requestedHistoryDays
+                      ? `${institution.requestedHistoryDays} days requested`
+                      : "Request not recorded"}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        <div className="border-t border-[#e7d2ad] bg-[#fff9ed] px-5 py-4 text-xs leading-5 text-[#806b53]">
+          Existing Plaid connections cannot have their original history window increased in place. If an older connection shows a short span, reconnect that institution through Plaid Link to make a fresh 730-day request. Finance OS never removes a connection automatically.
+        </div>
+      </Card>
+
       <div className="mt-4 grid gap-4 md:grid-cols-3">
         <Card className="p-5">
           <p className="text-xs font-medium text-[#71808e]">Checking floor</p>
@@ -351,4 +427,32 @@ export function SetupView() {
       ) : null}
     </FinanceShell>
   );
+}
+
+function CoverageMetric({
+  label,
+  value,
+  detail,
+}: {
+  label: string;
+  value: string;
+  detail: string;
+}) {
+  return (
+    <div className="border-b p-5 last:border-b-0 sm:[&:nth-last-child(-n+2)]:border-b-0 xl:border-b-0 xl:border-r xl:last:border-r-0">
+      <p className="text-xs font-medium text-[#71808e]">{label}</p>
+      <p className="mt-2 text-xl font-bold tracking-tight text-[#10233f]">{value}</p>
+      <p className="mt-1 text-xs leading-5 text-[#7b8792]">{detail}</p>
+    </div>
+  );
+}
+
+function formatCoverageDate(value?: string | null) {
+  if (!value) return "Waiting for sync";
+  return new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "UTC",
+  }).format(new Date(`${value}T12:00:00Z`));
 }

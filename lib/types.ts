@@ -23,7 +23,18 @@ export type MoneyFlow = {
   reviewTransferCount: number;
   classificationCoverage: number;
   transactionCount: number;
+  activeSpendDays?: number;
+  averageDailySpend?: number;
+  largestSpendDay?: number;
+  incomeSources?: MoneyFlowSource[];
   categories: SpendingCategory[];
+};
+
+export type MoneyFlowSource = {
+  name: string;
+  amount: number;
+  transactionCount: number;
+  color: string;
 };
 
 export type NetWorthPoint = {
@@ -68,6 +79,32 @@ export type Transaction = {
   amount: number;
   pending?: boolean;
   paymentChannel?: string | null;
+  flowType?: "income" | "spending" | "transfer" | "other";
+};
+
+export type DailyMoneyActivity = {
+  date: string;
+  income: number;
+  spending: number;
+  internalTransfers: number;
+  transactionCount: number;
+  pendingCount: number;
+  transferCount: number;
+};
+
+export type CalendarMonthData = MoneyFlow & {
+  activeTransactionDays: number;
+  days: DailyMoneyActivity[];
+  transactions: Transaction[];
+};
+
+export type MonthlyPlanItem = {
+  id: string;
+  label: string;
+  category: string;
+  amount: number;
+  dueDay: number;
+  kind: "fixed" | "flexible" | "investing";
 };
 
 export type Account = {
@@ -138,11 +175,46 @@ export type FinancialProfile = {
   timeZone: string;
 };
 
+export type InstitutionDataCoverage = {
+  id: string;
+  institution: string;
+  accountCount: number;
+  transactionCount: number;
+  requestedHistoryDays: number | null;
+  oldestTransactionDate: string | null;
+  newestTransactionDate: string | null;
+  calendarSpanDays: number;
+  calendarMonths: number;
+};
+
+export type DataCoverage = {
+  configuredHistoryDays: number;
+  maximumHistoryDays: number;
+  storedTransactions: number;
+  postedTransactions: number;
+  pendingTransactions: number;
+  oldestTransactionDate: string | null;
+  newestTransactionDate: string | null;
+  calendarSpanDays: number;
+  calendarMonths: number;
+  balanceSnapshotCount: number;
+  oldestBalanceSnapshotDate: string | null;
+  newestBalanceSnapshotDate: string | null;
+  balanceSnapshotDays: number;
+  institutions: InstitutionDataCoverage[];
+};
+
 export type SetupStatus = {
   apiReady: boolean;
   databaseReady: boolean;
   plaidConfigured: boolean;
   plaidEnvironment: string;
+  connectionMode: "sandbox" | "real";
+  oauthConfigured: boolean;
+  realDataAcknowledged: boolean;
+  storageProfile: string;
+  configuredHistoryDays: number;
+  dataCoverage: DataCoverage;
   connectedInstitutions: number;
   connectedAccounts: number;
   successfulSyncs: number;
