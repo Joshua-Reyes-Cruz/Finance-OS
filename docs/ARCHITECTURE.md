@@ -80,7 +80,15 @@ The operational tables are:
 Two evidence tables support graphs without inventing data:
 
 - `holdings`
+- `holding_snapshots`
 - `balance_snapshots`
+
+Three payroll-ledger tables preserve exact pay-statement evidence and reversible
+import batches:
+
+- `payroll_statements`
+- `payroll_imports`
+- `payroll_import_rows`
 
 The app does not need a `users` table because V1 intentionally has one local
 user and no authentication boundary.
@@ -107,6 +115,13 @@ by readiness or dashboard endpoints.
 6. Current account balances are recorded as observed daily snapshots.
 7. `sync_history` records success, failure, counts, and completion time.
 8. Snapshot calculations derive cards, charts, insights, and forecasts.
+
+Payroll CSVs use a separate local path. Each row is reconciled before insertion,
+then matched one-to-one (or to a split set of up to three deposits) by net amount
+and a five-day date window. Matched bank deposits remain in the transaction
+ledger but are removed from aggregate income before paystub net pay is added
+once. Payroll-direct assets supersede holdings cost-basis estimates for that
+month; holdings snapshots remain the source of account balances and gains.
 
 Optional recurring or investment endpoints can be unavailable without
 discarding core account and transaction data.

@@ -22,6 +22,7 @@ credit scores, trading, crypto wallets, multi-user households, or an AI chat.
 flowchart LR
   P[Plaid] --> N[Node + Vite]
   C[Institution CSV] --> N
+  Y[Payroll CSV] --> N
   N --> S[(SQLite)]
   N --> U[Finance dashboard]
 ```
@@ -170,6 +171,13 @@ manual local institution and account. The original CSV is not retained. Stable
 transaction IDs and deterministic fingerprints prevent the same statement from
 being imported twice. See [Transaction data and CSV imports](docs/TRANSACTION_DATA.md).
 
+For deductions that never touch a bank account, open **Money Flow → Payroll
+ledger** and import a `finance-os-payroll-v1` CSV. The importer validates the
+paystub accounting identities, matches net pay to nearby bank deposits, and
+routes employee and employer 401(k), HSA, ESPP, and stock-award value to the
+investment side of the flow. Imports can be undone by batch. See
+[Payroll data](docs/PAYROLL_DATA.md).
+
 Sync also runs when **Sync now** is selected and, while the local app is open,
 at the configured daily synchronization time.
 
@@ -178,8 +186,9 @@ at the configured daily synchronization time.
 - **Overview:** net worth, cash, investments, card debt, income, spending,
   net-worth growth, cash flow, forecast, categories, and recent transactions
 - **Money Flow:** a weighted Sankey from detected income sources through the
-  monthly pool into actual spending categories and retained cash, with internal
-  transfers reconciled separately from spending
+  gross-pay, tax, bank cash, investment, spending, and retained-cash branches.
+  Imported pay statements are matched to bank net-pay deposits so income is not
+  counted twice
 - **Money Calendar:** backend-calculated daily transaction activity from the
   same reconciled SQLite rows as the monthly totals, complete month comparisons,
   and editable plans for future months
@@ -224,15 +233,16 @@ cloud-synced or public folders without an intentional encrypted backup plan.
   oldest and newest locally stored transaction dates.
 - Income is counted only when a positive transaction has income or payroll
   evidence. Transfers are excluded from income and spending.
-- Plaid bank transactions show net paycheck deposits, not gross pay. Payroll
-  taxes, benefits, and withholding require a future paystub or payroll source;
-  Finance OS does not estimate or invent those deductions.
+- Plaid bank transactions show net paycheck deposits, not gross pay. The payroll
+  importer adds exact statement earnings, taxes, benefits, 401(k), HSA, ESPP,
+  employer contributions, and stock awards. When no payroll statement exists,
+  Finance OS keeps the net-pay boundary and does not invent deductions.
 - Recurring charges and holdings depend on what the selected Plaid Item and
   products make available.
 - Standard Plaid Transactions does not include investment transactions. Finance
-  OS imports investment holdings, while investment activity currently requires
-  a statement CSV; a dedicated Investments Transactions integration is future
-  work.
+  OS imports investment holdings. Payroll-direct contributions come from the
+  payroll ledger; later holdings snapshots measure balances and market results.
+  A dedicated Investments Transactions integration remains future work.
 - Cash forecasts are transparent baselines, not guarantees.
 - Investment paths are illustrative scenarios, not financial advice.
 - Sandbox confirms the software flow with fake data. Real institutions require

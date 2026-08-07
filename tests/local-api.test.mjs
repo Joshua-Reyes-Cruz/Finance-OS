@@ -20,6 +20,53 @@ function testEnvironment() {
   };
 }
 
+function payrollStatement(overrides = {}) {
+  return {
+    schema_version: "finance-os-payroll-v1",
+    statement_id: `payroll:${"b".repeat(32)}`,
+    employer: "Example Employer",
+    pay_date: "2026-07-15",
+    period_start: "2026-07-01",
+    period_end: "2026-07-15",
+    pay_frequency: "semimonthly",
+    base_salary: 5000,
+    stock_award_income: 0,
+    other_earnings: 0,
+    total_earnings: 5000,
+    federal_income_tax: 700,
+    social_security_tax: 300,
+    medicare_tax: 70,
+    wa_cares_tax: 30,
+    total_taxes: 1100,
+    hsa_employee_contribution: 100,
+    employee_life_insurance: 10,
+    long_term_disability_imputed_income: 0,
+    espp_contribution: 400,
+    total_benefits: 510,
+    retirement_401k_pretax: 1000,
+    retirement_401k_roth: 0,
+    total_retirement: 1000,
+    imputed_life_insurance: 0,
+    espp_disqualifying_disposition: 0,
+    employer_401k_match: 500,
+    employer_hsa_contribution: 50,
+    stock_award_taxes_offset: 0,
+    long_term_disability_offset: 0,
+    stock_award_income_offset: 0,
+    total_other_deductions: 0,
+    federal_taxable_wages: 3900,
+    net_pay: 2390,
+    employee_direct_investments: 1500,
+    employer_direct_investments: 550,
+    stock_award_net_value: 0,
+    wealth_received: 4440,
+    paystub_reconciliation_difference: 0,
+    source_file: "demo-pay-statement.pdf",
+    source_document_sha256: "a".repeat(64),
+    ...overrides,
+  };
+}
+
 test("an empty local database returns a truthful local-empty snapshot", () => {
   const directory = mkdtempSync(resolve(tmpdir(), "finance-os-empty-"));
   const service = new LocalFinanceService({
@@ -533,6 +580,83 @@ test("manual CSV rows create a local institution and remain idempotent on re-imp
     assert.equal(snapshot.metrics.find((item) => item.id === "spending").value, 134.75);
     assert.equal(calendar.transactions.length, 3);
     assert.equal(calendar.days.find((day) => day.date === "2026-07-02").spending, 24.75);
+  } finally {
+    service.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("payroll imports match bank net pay once, route direct investments, and can be undone", () => {
+  const directory = mkdtempSync(resolve(tmpdir(), "finance-os-payroll-"));
+  const service = new LocalFinanceService({
+    env: { FINANCE_OS_AUTO_SYNC: "false", FINANCE_OS_TIME_ZONE: "UTC" },
+    databasePath: resolve(directory, "finance.db"),
+    keyPath: resolve(directory, "token.key"),
+    now: () => fixedNow,
+  });
+
+  try {
+    service.importManualTransactions({
+      institutionName: "Example Bank",
+      accountName: "Checking",
+      accountType: "checking",
+      fileName: "checking.csv",
+      transactions: [{
+        date: "2026-07-16",
+        description: "Example Employer Payroll",
+        amount: 2390,
+        category: "Income",
+        sourceId: "payroll-deposit-1",
+      }],
+    });
+    const first = service.importPayrollStatements({
+      fileName: "payroll.csv",
+      statements: [payrollStatement()],
+    });
+    const second = service.importPayrollStatements({
+      fileName: "payroll-copy.csv",
+      statements: [payrollStatement()],
+    });
+    const snapshot = service.getSnapshot();
+    const flow = snapshot.moneyFlow;
+
+    assert.equal(first.imported, 1);
+    assert.equal(first.duplicates, 0);
+    assert.equal(second.imported, 0);
+    assert.equal(second.duplicates, 1);
+    assert.equal(snapshot.payroll.statementCount, 1);
+    assert.equal(flow.externalIncome, 2390);
+    assert.equal(flow.payroll.matchedNetPayCount, 1);
+    assert.equal(flow.payroll.unmatchedNetPayCount, 0);
+    assert.equal(flow.payroll.grossPay, 5000);
+    assert.equal(flow.directPayrollInvestments, 2050);
+    assert.equal(flow.investmentContributionSource, "payroll");
+    assert.equal(flow.wealthAdded, 4440);
+    assert.equal(
+      flow.investmentDestinations.find((item) => item.accountType === "401(k)").amount,
+      1500,
+    );
+    assert.equal(
+      flow.investmentDestinations.find((item) => item.accountType === "HSA").amount,
+      150,
+    );
+    assert.equal(service.getDataCoverage().payrollStatementCount, 1);
+
+    const firstUndo = service.deletePayrollImport(first.batchId);
+    assert.equal(firstUndo.removedStatements, 0);
+    assert.equal(service.getPayrollSummary().statementCount, 1);
+    const secondUndo = service.deletePayrollImport(second.batchId);
+    assert.equal(secondUndo.removedStatements, 1);
+    assert.equal(service.getPayrollSummary().statementCount, 0);
+    assert.equal(service.getSnapshot().moneyFlow.directPayrollInvestments, 0);
+
+    assert.throws(
+      () => service.importPayrollStatements({
+        fileName: "broken.csv",
+        statements: [payrollStatement({ net_pay: 999 })],
+      }),
+      /net pay differs by more than five cents/i,
+    );
   } finally {
     service.close();
     rmSync(directory, { recursive: true, force: true });

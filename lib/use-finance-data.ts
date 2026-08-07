@@ -1,6 +1,6 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { demoSnapshot } from "./demo-data";
 import type {
   CalendarMonthData,
@@ -14,6 +14,16 @@ export const financeApiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? "";
 export const financeApiEnabled =
   process.env.NEXT_PUBLIC_FINANCE_API === "true" ||
   Boolean(process.env.NEXT_PUBLIC_API_BASE_URL);
+
+export async function invalidateAllFinanceData(queryClient: QueryClient) {
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: ["finance-snapshot"] }),
+    queryClient.invalidateQueries({ queryKey: ["finance-transactions"] }),
+    queryClient.invalidateQueries({ queryKey: ["finance-transaction-diagnostics"] }),
+    queryClient.invalidateQueries({ queryKey: ["finance-calendar-month"] }),
+    queryClient.invalidateQueries({ queryKey: ["finance-setup-status"] }),
+  ]);
+}
 
 async function getSnapshot(): Promise<FinanceSnapshot> {
   if (!financeApiEnabled) {
@@ -314,6 +324,10 @@ async function getSetupStatus(): Promise<SetupStatus> {
         oldestBalanceSnapshotDate: demoSnapshot.netWorthHistory.at(0)?.date ?? null,
         newestBalanceSnapshotDate: demoSnapshot.netWorthHistory.at(-1)?.date ?? null,
         balanceSnapshotDays: demoSnapshot.netWorthHistory.length,
+        payrollStatementCount: demoSnapshot.payroll?.statementCount ?? 0,
+        oldestPayrollDate: demoSnapshot.payroll?.firstPayDate ?? null,
+        newestPayrollDate: demoSnapshot.payroll?.lastPayDate ?? null,
+        payrollMonths: demoSnapshot.payroll?.monthCount ?? 0,
         institutions: [],
       },
       connectedInstitutions: 0,

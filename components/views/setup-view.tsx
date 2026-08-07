@@ -340,7 +340,7 @@ export function SetupView() {
           </span>
         </div>
 
-        <div className="grid sm:grid-cols-2 xl:grid-cols-4">
+        <div className="grid sm:grid-cols-2 xl:grid-cols-5">
           <CoverageMetric
             label="Transactions stored"
             value={(coverage?.storedTransactions ?? 0).toLocaleString()}
@@ -360,6 +360,11 @@ export function SetupView() {
             label="Net-worth observations"
             value={`${coverage?.balanceSnapshotDays ?? 0} day${coverage?.balanceSnapshotDays === 1 ? "" : "s"}`}
             detail={coverage?.oldestBalanceSnapshotDate ? `Observed since ${formatCoverageDate(coverage.oldestBalanceSnapshotDate)}` : "Begins with the first local balance sync"}
+          />
+          <CoverageMetric
+            label="Payroll statements"
+            value={(coverage?.payrollStatementCount ?? 0).toLocaleString()}
+            detail={coverage?.oldestPayrollDate ? `${coverage.payrollMonths} months · ${formatCoverageDate(coverage.oldestPayrollDate)} to ${formatCoverageDate(coverage.newestPayrollDate)}` : "Import from Money Flow for gross-pay detail"}
           />
         </div>
 

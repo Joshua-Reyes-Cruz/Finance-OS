@@ -89,5 +89,6 @@ file.
 Manual institutions do not synchronize automatically. Import overlapping CSVs
 as new statements become available; duplicate rows are ignored. OFX/QFX, PDF
 statement extraction, brokerage lots, and Plaid's separate Investments
-Transactions endpoint are logical follow-on integrations, not part of this
-iteration.
+Transactions endpoint are logical follow-on integrations. Payroll deductions
+that never reach a bank account use the separate, reversible payroll-ledger
+workflow described in [Payroll data](PAYROLL_DATA.md).

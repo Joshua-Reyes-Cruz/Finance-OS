@@ -23,6 +23,7 @@ import type {
   Holding,
   InvestmentProjectionPoint,
   NetWorthPoint,
+  PortfolioSnapshot,
   SpendingCategory,
 } from "@/lib/types";
 import { formatCurrency } from "@/lib/utils";
@@ -275,6 +276,53 @@ export function InvestmentProjectionChart({
             dot={false}
           />
         </LineChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+export function PortfolioHistoryChart({
+  data,
+}: {
+  data: PortfolioSnapshot["history"];
+}) {
+  return (
+    <div className="h-[280px] w-full">
+      <ResponsiveContainer width="100%" height="100%">
+        <AreaChart data={data} margin={{ top: 18, right: 12, left: 0, bottom: 0 }}>
+          <defs>
+            <linearGradient id="portfolioHistoryFill" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#168467" stopOpacity={0.24} />
+              <stop offset="100%" stopColor="#168467" stopOpacity={0.02} />
+            </linearGradient>
+          </defs>
+          <CartesianGrid stroke="#e7e9e7" strokeDasharray="4 4" vertical={false} />
+          <XAxis
+            dataKey="label"
+            axisLine={false}
+            tickLine={false}
+            tick={{ fill: "#72808d", fontSize: 11 }}
+            dy={8}
+          />
+          <YAxis
+            axisLine={false}
+            tickLine={false}
+            tick={{ fill: "#72808d", fontSize: 11 }}
+            tickFormatter={(value) => `$${Math.round(value / 1000)}k`}
+          />
+          <Tooltip
+            contentStyle={tooltipStyle}
+            formatter={(value) => [formatCurrency(Number(value)), "Portfolio value"]}
+          />
+          <Area
+            type="monotone"
+            dataKey="value"
+            stroke="#168467"
+            strokeWidth={2.8}
+            fill="url(#portfolioHistoryFill)"
+            activeDot={{ r: 4, fill: "#168467" }}
+          />
+        </AreaChart>
       </ResponsiveContainer>
     </div>
   );

@@ -18,6 +18,21 @@ export type MoneyFlow = {
   externalIncome: number;
   actualSpending: number;
   netRetained: number;
+  cashRetained?: number;
+  wealthAdded?: number;
+  investmentContributions?: number;
+  directPayrollInvestments?: number;
+  cashFundedInvestments?: number;
+  detectedInvestmentContributions?: number;
+  estimatedInvestmentContributions?: number;
+  investmentContributionSource?:
+    | "transactions"
+    | "snapshot-estimate"
+    | "payroll"
+    | "mixed"
+    | "none";
+  investmentDestinations?: MoneyFlowInvestmentDestination[];
+  payroll?: PayrollFlow | null;
   internalTransfers: number;
   matchedTransferCount: number;
   reviewTransferCount: number;
@@ -28,6 +43,45 @@ export type MoneyFlow = {
   largestSpendDay?: number;
   incomeSources?: MoneyFlowSource[];
   categories: SpendingCategory[];
+};
+
+export type MoneyFlowInvestmentDestination = {
+  name: string;
+  accountType: string;
+  amount: number;
+  source: "transactions" | "snapshot-estimate" | "payroll";
+};
+
+export type PayrollFlow = {
+  source: "payroll-import";
+  statementCount: number;
+  employers: string[];
+  grossPay: number;
+  basePay: number;
+  stockAwardIncome: number;
+  otherEarnings: number;
+  federalTaxableWages: number;
+  taxes: number;
+  federalIncomeTax: number;
+  socialSecurityTax: number;
+  medicareTax: number;
+  stateAndLocalTax: number;
+  employeeBenefits: number;
+  employeeDirectInvestments: number;
+  retirementPretax: number;
+  retirementRoth: number;
+  hsaEmployee: number;
+  espp: number;
+  employerDirectInvestments: number;
+  employer401kMatch: number;
+  employerHsa: number;
+  stockAwardNetValue: number;
+  netPay: number;
+  matchedNetPayCount: number;
+  unmatchedNetPayCount: number;
+  matchedDepositCount: number;
+  wealthReceived: number;
+  reconciliationDifference: number;
 };
 
 export type MoneyFlowSource = {
@@ -126,6 +180,7 @@ export type Account = {
   balance: number;
   availableBalance?: number | null;
   creditLimit?: number | null;
+  source?: "plaid" | "manual" | "demo";
   lastSync: string;
 };
 
@@ -140,12 +195,52 @@ export type Subscription = {
 };
 
 export type Holding = {
+  id?: string;
   symbol: string;
   name: string;
   account: string;
   value: number;
   allocation: number;
   gain: number;
+  totalGain?: number | null;
+  quantity?: number | null;
+  price?: number | null;
+  costBasis?: number | null;
+  asOfDate?: string | null;
+  positionType?: string;
+  source?: "plaid" | "manual";
+};
+
+export type PortfolioSnapshot = {
+  asOfDate: string | null;
+  totalValue: number;
+  holdingsValue: number;
+  reconciliation: number;
+  costBasis: number;
+  totalGain: number;
+  gainPercent: number;
+  accountCount: number;
+  holdingCount: number;
+  changeSincePriorSnapshot: number | null;
+  accounts: Array<{
+    id: string;
+    institution: string;
+    name: string;
+    mask: string;
+    type: Account["type"];
+    balance: number;
+    holdingsValue: number;
+    holdingCount: number;
+    costBasis: number | null;
+    totalGain: number | null;
+    asOfDate: string | null;
+    allocation: number;
+  }>;
+  history: Array<{
+    date: string;
+    label: string;
+    value: number;
+  }>;
 };
 
 export type Insight = {
@@ -204,7 +299,39 @@ export type DataCoverage = {
   oldestBalanceSnapshotDate: string | null;
   newestBalanceSnapshotDate: string | null;
   balanceSnapshotDays: number;
+  payrollStatementCount: number;
+  oldestPayrollDate: string | null;
+  newestPayrollDate: string | null;
+  payrollMonths: number;
   institutions: InstitutionDataCoverage[];
+};
+
+export type PayrollImportSummary = {
+  id: string;
+  fileName: string;
+  rowCount: number;
+  importedCount: number;
+  duplicateCount: number;
+  statementCount: number;
+  firstPayDate: string | null;
+  lastPayDate: string | null;
+  importedAt: string;
+};
+
+export type PayrollSummary = {
+  schemaVersion: "finance-os-payroll-v1";
+  statementCount: number;
+  monthCount: number;
+  firstPayDate: string | null;
+  lastPayDate: string | null;
+  totalEarnings: number;
+  totalTaxes: number;
+  netPay: number;
+  employeeDirectInvestments: number;
+  employerDirectInvestments: number;
+  stockAwardNetValue: number;
+  wealthReceived: number;
+  imports: PayrollImportSummary[];
 };
 
 export type SetupStatus = {
@@ -282,6 +409,8 @@ export type FinanceSnapshot = {
   accounts: Account[];
   subscriptions: Subscription[];
   holdings: Holding[];
+  portfolioSnapshot?: PortfolioSnapshot;
+  payroll?: PayrollSummary;
   insights: Insight[];
   timeline: FinancialEvent[];
   profile: FinancialProfile;

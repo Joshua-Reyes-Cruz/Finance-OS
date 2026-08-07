@@ -15,13 +15,14 @@ import {
   SearchCheck,
   WalletCards,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { Sankey } from "recharts";
 import type {
   LinkProps as RechartsSankeyLinkProps,
   NodeProps as RechartsSankeyNodeProps,
 } from "recharts/types/chart/Sankey";
 import { FinanceShell } from "@/components/finance-shell";
+import { PayrollCsvImport } from "@/components/payroll-csv-import";
 import { Card } from "@/components/ui/card";
 import { useFinanceData } from "@/lib/use-finance-data";
 import type { MoneyFlow } from "@/lib/types";
@@ -43,7 +44,7 @@ type FlowNodeDatum = {
   amount: number;
   percentage: number;
   color: string;
-  role: "income-source" | "income-pool" | "shortfall" | "spending-pool" | "category" | "retained";
+  role: "source" | "pool" | "shortfall" | "use" | "category" | "retained";
 };
 
 type FlowLinkDatum = {
@@ -67,6 +68,9 @@ export function MoneyFlowView() {
   const income = flow?.externalIncome ?? 0;
   const spending = flow?.actualSpending ?? 0;
   const retained = flow?.netRetained ?? income - spending;
+  const payroll = flow.payroll;
+  const invested = flow.investmentContributions ?? 0;
+  const wealthAdded = flow.wealthAdded ?? retained + (flow.directPayrollInvestments ?? 0);
   const incomeSourceCount = flow.incomeSources?.length || (income > 0 ? 1 : 0);
   const activeSpendDays = flow.activeSpendDays ?? Math.max(Math.min(flow.transactionCount, 30), 1);
   const averageDailySpend = flow.averageDailySpend ?? spending / activeSpendDays;
@@ -137,12 +141,19 @@ export function MoneyFlowView() {
         ) : null}
       </Card>
 
-      <section className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+      <section className="grid gap-3 md:grid-cols-2 xl:grid-cols-6">
+        <FlowMetric
+          icon={Banknote}
+          label={payroll ? "Gross payroll" : "Detected income"}
+          value={payroll?.grossPay ?? income}
+          detail={payroll ? "Before taxes and payroll allocations" : "Money entering your financial system"}
+          tone="income"
+        />
         <FlowMetric
           icon={ArrowDownRight}
-          label="External income"
+          label="Bank net income"
           value={income}
-          detail="Money entering your financial system"
+          detail={payroll ? "Net pay plus other bank income" : "Money entering your financial system"}
           tone="income"
         />
         <FlowMetric
@@ -154,10 +165,17 @@ export function MoneyFlowView() {
         />
         <FlowMetric
           icon={WalletCards}
-          label={retained >= 0 ? "Net retained" : "Cash-flow deficit"}
-          value={Math.abs(retained)}
-          detail={retained >= 0 ? "Income not consumed this month" : "Spending above detected income"}
-          tone={retained >= 0 ? "retained" : "spending"}
+          label="Invested / allocated"
+          value={invested}
+          detail="Payroll-direct plus cash-funded investing"
+          tone="retained"
+        />
+        <FlowMetric
+          icon={CircleDollarSign}
+          label={wealthAdded >= 0 ? "Wealth added" : "Wealth draw"}
+          value={Math.abs(wealthAdded)}
+          detail="Cash retained plus direct asset additions"
+          tone={wealthAdded >= 0 ? "retained" : "spending"}
         />
         <FlowMetric
           icon={Repeat2}
@@ -173,7 +191,9 @@ export function MoneyFlowView() {
           <div>
             <div className="flex items-center gap-2">
               <CircleDollarSign className="size-5 text-[#168467]" />
-              <h2 className="text-lg font-semibold">Sources → monthly pool → actual uses</h2>
+              <h2 className="text-lg font-semibold">
+                {payroll ? "Gross earnings → deductions → cash and investments" : "Sources → monthly pool → actual uses"}
+              </h2>
             </div>
             <p className="mt-1 text-xs text-[#74808d]">
               Band width equals dollars. Actual uses of money reconcile to the same monthly transaction ledger.
@@ -215,8 +235,8 @@ export function MoneyFlowView() {
         <div className="grid border-t bg-[#fbfcfa] md:grid-cols-3">
           <FlowNote
             icon={Banknote}
-            title={`${incomeSourceCount} detected income source${incomeSourceCount === 1 ? "" : "s"}`}
-            detail="Deposits are grouped by their Plaid merchant or transaction description."
+            title={payroll ? `${payroll.statementCount} reconciled pay statement${payroll.statementCount === 1 ? "" : "s"}` : `${incomeSourceCount} detected income source${incomeSourceCount === 1 ? "" : "s"}`}
+            detail={payroll ? `${formatCurrency(payroll.grossPay)} gross pay is separated from bank net pay.` : "Deposits are grouped by their Plaid merchant or transaction description."}
           />
           <FlowNote
             icon={Repeat2}
@@ -225,11 +245,61 @@ export function MoneyFlowView() {
           />
           <FlowNote
             icon={Info}
-            title="Net-pay boundary"
-            detail="Plaid sees the paycheck after payroll deductions. Taxes, insurance, benefits, and withholding require payroll or paystub data, so Finance OS does not invent them."
+            title={payroll ? "Payroll-to-bank reconciliation" : "Net-pay boundary"}
+            detail={payroll ? `${payroll.matchedNetPayCount} of ${payroll.statementCount} net-pay amounts matched bank deposits. Matched deposits are excluded from income before payroll net pay is added once.` : "Plaid sees the paycheck after payroll deductions. Import the payroll ledger to add exact taxes, benefits, and withholding."}
           />
         </div>
       </Card>
+
+      {payroll ? (
+        <Card className="mt-4 p-5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-semibold">Payroll reconciliation</h2>
+              <p className="mt-1 text-xs text-[#75808d]">
+                Exact statement values for {flow.periodLabel}; no tax or contribution estimates.
+              </p>
+            </div>
+            <span className={`rounded-full px-3 py-1.5 text-xs font-semibold ${
+              payroll.unmatchedNetPayCount === 0
+                ? "bg-[#edf7f2] text-[#168467]"
+                : "bg-[#fff4df] text-[#a46725]"
+            }`}>
+              {payroll.matchedNetPayCount}/{payroll.statementCount} bank matches
+            </span>
+          </div>
+          <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+            <BreakdownGroup title="Earnings">
+              <BreakdownRow label="Base salary" value={payroll.basePay} />
+              <BreakdownRow label="Stock award income" value={payroll.stockAwardIncome} />
+              <BreakdownRow label="Other earnings" value={payroll.otherEarnings} />
+              <BreakdownRow label="Gross payroll" value={payroll.grossPay} strong />
+            </BreakdownGroup>
+            <BreakdownGroup title="Taxes">
+              <BreakdownRow label="Federal income" value={payroll.federalIncomeTax} />
+              <BreakdownRow label="Social Security" value={payroll.socialSecurityTax} />
+              <BreakdownRow label="Medicare" value={payroll.medicareTax} />
+              <BreakdownRow label="WA Cares / local" value={payroll.stateAndLocalTax} />
+              <BreakdownRow label="Total taxes" value={payroll.taxes} strong />
+            </BreakdownGroup>
+            <BreakdownGroup title="Direct asset additions">
+              <BreakdownRow label="401(k) employee" value={payroll.retirementPretax + payroll.retirementRoth} />
+              <BreakdownRow label="HSA employee" value={payroll.hsaEmployee} />
+              <BreakdownRow label="ESPP" value={payroll.espp} />
+              <BreakdownRow label="Employer additions" value={payroll.employerDirectInvestments} />
+              <BreakdownRow label="Net stock award" value={payroll.stockAwardNetValue} />
+              <BreakdownRow label="Total direct" value={flow.directPayrollInvestments ?? 0} strong />
+            </BreakdownGroup>
+            <BreakdownGroup title="Monthly outcome">
+              <BreakdownRow label="Bank net pay" value={payroll.netPay} />
+              <BreakdownRow label="Other bank income" value={Math.max(flow.externalIncome - payroll.netPay, 0)} />
+              <BreakdownRow label="Actual spending" value={flow.actualSpending} />
+              <BreakdownRow label="Cash retained" value={flow.cashRetained ?? 0} />
+              <BreakdownRow label="Wealth added" value={flow.wealthAdded ?? 0} strong />
+            </BreakdownGroup>
+          </div>
+        </Card>
+      ) : null}
 
       <section className="mt-4 grid gap-4 lg:grid-cols-3">
         <Card className="p-5">
@@ -305,6 +375,8 @@ export function MoneyFlowView() {
           <BoundaryItem icon={Repeat2} title="Movement" detail="Money changing accounts is shown for visibility, never counted twice." />
         </div>
       </Card>
+
+      <PayrollCsvImport payroll={data.payroll} />
     </FinanceShell>
   );
 }
@@ -312,44 +384,161 @@ export function MoneyFlowView() {
 function buildSankeyData(flow: MoneyFlow) {
   const income = Math.max(flow.externalIncome, 0);
   const spending = Math.max(flow.actualSpending, 0);
-  const retained = Math.max(flow.netRetained, 0);
+  const cashFunded = Math.max(flow.cashFundedInvestments ?? 0, 0);
+  const directInvesting = Math.max(flow.directPayrollInvestments ?? 0, 0);
+  const totalInvesting = directInvesting + cashFunded;
+  const cashRetained = Math.max(
+    flow.cashRetained ?? income - spending - cashFunded,
+    0,
+  );
+  const denominator = Math.max(
+    flow.payroll?.grossPay ?? income,
+    income + directInvesting,
+    spending,
+    1,
+  );
   const nodes: FlowNodeDatum[] = [];
   const links: FlowLinkDatum[] = [];
   const addNode = (node: FlowNodeDatum) => {
     nodes.push(node);
     return nodes.length - 1;
   };
+  const addLink = (
+    source: number,
+    target: number,
+    value: number,
+    color: string,
+    label: string,
+  ) => {
+    if (value > 0) links.push({ source, target, value, color, label });
+  };
 
   let incomePool: number | null = null;
-  const sources = flow.incomeSources?.length
-    ? flow.incomeSources
-    : income > 0
-      ? [{ name: "Detected income", amount: income, transactionCount: 0, color: sourceColors[0] }]
-      : [];
+  let investmentPool: number | null = null;
+  const payroll = flow.payroll;
 
-  if (income > 0) {
+  if (payroll) {
+    const grossPool = addNode({
+      name: "Gross payroll",
+      amount: payroll.grossPay,
+      percentage: 100,
+      color: "#2f7476",
+      role: "pool",
+    });
+    [
+      { name: "Base salary", amount: payroll.basePay, color: sourceColors[0] },
+      { name: "Stock award income", amount: payroll.stockAwardIncome, color: sourceColors[1] },
+      { name: "Other earnings", amount: payroll.otherEarnings, color: sourceColors[2] },
+    ]
+      .filter((source) => source.amount > 0)
+      .forEach((source) => {
+        const sourceIndex = addNode({
+          name: source.name,
+          amount: source.amount,
+          percentage: percentage(source.amount, payroll.grossPay),
+          color: source.color,
+          role: "source",
+        });
+        addLink(sourceIndex, grossPool, source.amount, source.color, `${source.name} to gross payroll`);
+      });
+
+    const taxNode = addNode({
+      name: "Payroll taxes",
+      amount: payroll.taxes,
+      percentage: percentage(payroll.taxes, payroll.grossPay),
+      color: "#bd5356",
+      role: "use",
+    });
+    addLink(grossPool, taxNode, payroll.taxes, "#d77879", "Gross payroll to taxes");
+    if (payroll.employeeBenefits > 0) {
+      const benefitNode = addNode({
+        name: "Insurance / benefits",
+        amount: payroll.employeeBenefits,
+        percentage: percentage(payroll.employeeBenefits, payroll.grossPay),
+        color: "#c67b68",
+        role: "use",
+      });
+      addLink(grossPool, benefitNode, payroll.employeeBenefits, "#d79580", "Gross payroll to benefits");
+    }
+
+    incomePool = addNode({
+      name: "Bank cash pool",
+      amount: income,
+      percentage: percentage(income, denominator),
+      color: "#347f81",
+      role: "pool",
+    });
+    addLink(grossPool, incomePool, payroll.netPay, "#77b8b6", "Gross payroll to bank net pay");
+
+    if (totalInvesting > 0) {
+      investmentPool = addNode({
+        name: "Invested / allocated",
+        amount: totalInvesting,
+        percentage: percentage(totalInvesting, denominator),
+        color: "#315a7c",
+        role: "pool",
+      });
+      addLink(
+        grossPool,
+        investmentPool,
+        payroll.employeeDirectInvestments + payroll.stockAwardNetValue,
+        "#7596b0",
+        "Employee payroll allocations",
+      );
+      if (payroll.employerDirectInvestments > 0) {
+        const employerNode = addNode({
+          name: "Employer contributions",
+          amount: payroll.employerDirectInvestments,
+          percentage: percentage(payroll.employerDirectInvestments, denominator),
+          color: "#6f8fa6",
+          role: "source",
+        });
+        addLink(
+          employerNode,
+          investmentPool,
+          payroll.employerDirectInvestments,
+          "#8aa7b5",
+          "Employer contributions to investments",
+        );
+      }
+    }
+    const otherBankIncome = Math.max(income - payroll.netPay, 0);
+    if (otherBankIncome > 0) {
+      const otherIncomeNode = addNode({
+        name: "Other bank income",
+        amount: otherBankIncome,
+        percentage: percentage(otherBankIncome, denominator),
+        color: sourceColors[3],
+        role: "source",
+      });
+      addLink(otherIncomeNode, incomePool, otherBankIncome, sourceColors[3], "Other income to bank cash");
+    }
+  } else if (income > 0) {
     incomePool = addNode({
       name: "External income",
       amount: income,
       percentage: 100,
       color: "#2f7476",
-      role: "income-pool",
+      role: "pool",
     });
+    const sources = flow.incomeSources?.length
+      ? flow.incomeSources
+      : [{ name: "Detected income", amount: income, transactionCount: 0, color: sourceColors[0] }];
     sources.forEach((source, index) => {
       const sourceIndex = addNode({
         name: source.name,
         amount: source.amount,
         percentage: percentage(source.amount, income),
         color: source.color || sourceColors[index % sourceColors.length],
-        role: "income-source",
+        role: "source",
       });
-      links.push({
-        source: sourceIndex,
-        target: incomePool as number,
-        value: Math.max(source.amount, 0.01),
-        color: source.color || sourceColors[index % sourceColors.length],
-        label: `${source.name} to external income`,
-      });
+      addLink(
+        sourceIndex,
+        incomePool as number,
+        source.amount,
+        source.color || sourceColors[index % sourceColors.length],
+        `${source.name} to external income`,
+      );
     });
   }
 
@@ -360,19 +549,11 @@ function buildSankeyData(flow: MoneyFlow) {
       amount: spending,
       percentage: percentage(spending, Math.max(income, spending)),
       color: "#b84e53",
-      role: "spending-pool",
+      role: "pool",
     });
     if (incomePool !== null) {
       const fundedByIncome = Math.min(income, spending);
-      if (fundedByIncome > 0) {
-        links.push({
-          source: incomePool,
-          target: spendingPool,
-          value: fundedByIncome,
-          color: "#d77779",
-          label: "Income used for posted spending",
-        });
-      }
+      addLink(incomePool, spendingPool, fundedByIncome, "#d77779", "Bank cash used for spending");
     }
     if (spending > income) {
       const shortfall = spending - income;
@@ -383,13 +564,7 @@ function buildSankeyData(flow: MoneyFlow) {
         color: "#6f7f91",
         role: "shortfall",
       });
-      links.push({
-        source: shortfallIndex,
-        target: spendingPool,
-        value: shortfall,
-        color: "#8795a3",
-        label: "Spending funded beyond detected income",
-      });
+      addLink(shortfallIndex, spendingPool, shortfall, "#8795a3", "Spending beyond detected income");
     }
 
     const topCategories = flow.categories.filter((category) => category.amount > 0).slice(0, 7);
@@ -415,44 +590,98 @@ function buildSankeyData(flow: MoneyFlow) {
         color,
         role: "category",
       });
-      links.push({
-        source: spendingPool as number,
-        target: categoryIndex,
-        value: Math.max(category.amount, 0.01),
-        color,
-        label: `Posted spending to ${category.name}`,
-      });
+      addLink(spendingPool as number, categoryIndex, category.amount, color, `Posted spending to ${category.name}`);
     });
   }
 
-  if (incomePool !== null && retained > 0) {
+  if (!investmentPool && totalInvesting > 0) {
+    investmentPool = addNode({
+      name: "Invested / allocated",
+      amount: totalInvesting,
+      percentage: percentage(totalInvesting, denominator),
+      color: "#315a7c",
+      role: "pool",
+    });
+    if (directInvesting > 0) {
+      const directNode = addNode({
+        name: flow.investmentContributionSource === "snapshot-estimate"
+          ? "Estimated direct contributions"
+          : "Direct contributions",
+        amount: directInvesting,
+        percentage: percentage(directInvesting, denominator),
+        color: "#6f8fa6",
+        role: "source",
+      });
+      addLink(directNode, investmentPool, directInvesting, "#8aa7b5", "Direct asset additions");
+    }
+  }
+  if (investmentPool !== null && cashFunded > 0) {
+    const availableAfterSpending = Math.max(income - spending, 0);
+    const fundedByIncome = Math.min(availableAfterSpending, cashFunded);
+    if (incomePool !== null) {
+      addLink(incomePool, investmentPool, fundedByIncome, "#6485a0", "Bank cash invested");
+    }
+    const shortfall = Math.max(cashFunded - fundedByIncome, 0);
+    if (shortfall > 0) {
+      const priorCashNode = addNode({
+        name: "Prior cash for investing",
+        amount: shortfall,
+        percentage: percentage(shortfall, totalInvesting),
+        color: "#6f7f91",
+        role: "shortfall",
+      });
+      addLink(priorCashNode, investmentPool, shortfall, "#8795a3", "Prior cash invested");
+    }
+  }
+
+  if (investmentPool !== null) {
+    const destinations = (flow.investmentDestinations ?? []).filter((item) => item.amount > 0);
+    const assigned = destinations.reduce((sum, destination) => sum + destination.amount, 0);
+    if (assigned + 0.01 < totalInvesting) {
+      destinations.push({
+        name: "Unassigned investments",
+        accountType: "Other",
+        amount: totalInvesting - assigned,
+        source: "transactions",
+      });
+    }
+    destinations.forEach((destination, index) => {
+      const color = ["#416b91", "#5a80a1", "#7596b0", "#8aa7b5", "#557388"][index % 5];
+      const destinationNode = addNode({
+        name: destination.name,
+        amount: destination.amount,
+        percentage: percentage(destination.amount, totalInvesting),
+        color,
+        role: "category",
+      });
+      addLink(investmentPool as number, destinationNode, destination.amount, color, `Investing to ${destination.name}`);
+    });
+  }
+
+  if (incomePool !== null && cashRetained > 0) {
     const retainedIndex = addNode({
-      name: "Net retained",
-      amount: retained,
-      percentage: percentage(retained, income),
+      name: "Cash retained",
+      amount: cashRetained,
+      percentage: percentage(cashRetained, income),
       color: "#18324f",
       role: "retained",
     });
-    links.push({
-      source: incomePool,
-      target: retainedIndex,
-      value: retained,
-      color: "#395672",
-      label: "Income retained after spending",
-    });
+    addLink(incomePool, retainedIndex, cashRetained, "#395672", "Cash retained after spending and investing");
   }
 
   return {
     data: { nodes, links },
-    sourceCount: nodes.filter((node) => node.role === "income-source" || node.role === "shortfall").length,
-    destinationCount: nodes.filter((node) => node.role === "category" || node.role === "retained").length,
+    sourceCount: nodes.filter((node) => node.role === "source" || node.role === "shortfall").length,
+    destinationCount: nodes.filter((node) =>
+      node.role === "category" || node.role === "retained" || node.role === "use",
+    ).length,
   };
 }
 
 function renderSankeyNode(props: RechartsSankeyNodeProps) {
   const { x, y, width, height } = props;
   const node = props.payload as typeof props.payload & FlowNodeDatum;
-  const labelOnLeft = node.role === "income-source" || node.role === "shortfall";
+  const labelOnLeft = node.role === "source" || node.role === "shortfall";
   const labelX = labelOnLeft ? x - 10 : x + width + 10;
   const anchor = labelOnLeft ? "end" : "start";
   const labelY = y + Math.max(height / 2, 8) - 4;
@@ -558,6 +787,32 @@ function FlowNote({ icon: Icon, title, detail }: { icon: typeof Banknote; title:
           <p className="mt-1 text-[11px] leading-5 text-[#6e7a89]">{detail}</p>
         </div>
       </div>
+    </div>
+  );
+}
+
+function BreakdownGroup({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <div className="rounded-xl border bg-[#fbfcfa] p-4">
+      <p className="mb-3 text-xs font-semibold uppercase tracking-[0.11em] text-[#697786]">{title}</p>
+      <div className="space-y-2">{children}</div>
+    </div>
+  );
+}
+
+function BreakdownRow({
+  label,
+  value,
+  strong = false,
+}: {
+  label: string;
+  value: number;
+  strong?: boolean;
+}) {
+  return (
+    <div className={`flex items-center justify-between gap-3 text-xs ${strong ? "border-t pt-2 font-bold text-[#10233f]" : "text-[#607080]"}`}>
+      <span>{label}</span>
+      <span className="tabular-nums">{formatCurrency(value)}</span>
     </div>
   );
 }

@@ -10,6 +10,7 @@ import {
 import {
   InvestmentDonut,
   InvestmentProjectionChart,
+  PortfolioHistoryChart,
 } from "@/components/charts";
 import { FinanceShell } from "@/components/finance-shell";
 import { Card } from "@/components/ui/card";
@@ -18,7 +19,8 @@ import { formatCurrency } from "@/lib/utils";
 
 export function InvestmentsView() {
   const { data } = useFinanceData();
-  const total = data.holdings.reduce((sum, holding) => sum + holding.value, 0);
+  const portfolio = data.portfolioSnapshot;
+  const total = portfolio?.totalValue ?? data.holdings.reduce((sum, holding) => sum + holding.value, 0);
   const investmentAccounts = data.accounts.filter((account) =>
     ["Brokerage", "401(k)", "HSA", "Roth IRA"].includes(account.type),
   );
@@ -31,18 +33,30 @@ export function InvestmentsView() {
 
   return (
     <FinanceShell title="Investments" description="Allocation, holdings, and account values—without the trading noise.">
-      <div className="grid gap-4 sm:grid-cols-3">
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <Card className="p-5">
           <p className="text-xs font-medium text-[#71808e]">Total invested</p>
           <p className="mt-2 text-3xl font-bold">{formatCurrency(total)}</p>
-          <p className="mt-2 flex items-center text-xs font-semibold text-[#168467]">
-            <ArrowUpRight className="mr-1 size-4" /> 7.31% this month
+          <p className={`mt-2 flex items-center text-xs font-semibold ${(portfolio?.changeSincePriorSnapshot ?? 0) >= 0 ? "text-[#168467]" : "text-[#c84c58]"}`}>
+            <ArrowUpRight className="mr-1 size-4" />
+            {portfolio?.changeSincePriorSnapshot == null
+              ? "First holdings snapshot"
+              : `${portfolio.changeSincePriorSnapshot >= 0 ? "+" : ""}${formatCurrency(portfolio.changeSincePriorSnapshot)} since prior snapshot`}
+          </p>
+        </Card>
+        <Card className="p-5">
+          <p className="text-xs font-medium text-[#71808e]">Measured gain / loss</p>
+          <p className={`mt-2 text-3xl font-bold ${(portfolio?.totalGain ?? 0) >= 0 ? "text-[#168467]" : "text-[#c84c58]"}`}>
+            {formatCurrency(portfolio?.totalGain ?? 0)}
+          </p>
+          <p className="mt-2 text-xs text-[#7b8792]">
+            {portfolio?.costBasis ? `${(portfolio.gainPercent ?? 0).toFixed(2)}% on ${formatCurrency(portfolio.costBasis)} cost basis` : "Add cost basis to measure market impact"}
           </p>
         </Card>
         <Card className="p-5">
           <p className="text-xs font-medium text-[#71808e]">Investment accounts</p>
           <p className="mt-2 text-3xl font-bold">{investmentAccounts.length}</p>
-          <p className="mt-2 text-xs text-[#7b8792]">Fidelity and Schwab</p>
+          <p className="mt-2 text-xs text-[#7b8792]">{portfolio?.holdingCount ?? data.holdings.length} current positions</p>
         </Card>
         <Card className="p-5">
           <p className="text-xs font-medium text-[#71808e]">Largest position</p>
@@ -52,6 +66,30 @@ export function InvestmentsView() {
           </p>
         </Card>
       </div>
+
+      <Card className="mt-4 min-w-0 p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <TrendingUp className="size-5 text-[#168467]" />
+              <h2 className="text-lg font-semibold">Observed portfolio value</h2>
+            </div>
+            <p className="mt-1 text-xs text-[#7b8792]">
+              Dated holdings snapshots only; Finance OS does not backfill invented market values.
+            </p>
+          </div>
+          <span className="rounded-full bg-[#edf4ee] px-3 py-1.5 text-xs font-semibold text-[#168467]">
+            {portfolio?.asOfDate ? `As of ${portfolio.asOfDate}` : "Waiting for first snapshot"}
+          </span>
+        </div>
+        {portfolio?.history?.length ? (
+          <PortfolioHistoryChart data={portfolio.history} />
+        ) : (
+          <div className="grid h-44 place-items-center text-center text-xs text-[#74808d]">
+            Import a dated holdings snapshot from Accounts to begin the observed history.
+          </div>
+        )}
+      </Card>
 
       <Card className="mt-4 min-w-0 p-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
@@ -102,7 +140,7 @@ export function InvestmentsView() {
             {data.holdings.map((holding, index) => {
               const colors = ["#10233f", "#168467", "#2d6f9f", "#d8893b", "#8a62a5", "#8aa49b"];
               return (
-                <div key={holding.symbol} className="flex items-center gap-2 text-xs">
+                <div key={holding.id ?? `${holding.account}-${holding.symbol}-${holding.name}`} className="flex items-center gap-2 text-xs">
                   <span className="size-2 rounded-full" style={{ background: colors[index % colors.length] }} />
                   <span className="font-semibold">{holding.symbol}</span>
                   <span className="ml-auto text-[#76828e]">{holding.allocation.toFixed(1)}%</span>
@@ -130,7 +168,7 @@ export function InvestmentsView() {
               </thead>
               <tbody className="divide-y">
                 {data.holdings.map((holding) => (
-                  <tr key={holding.symbol} className="hover:bg-[#fbfcfa]">
+                  <tr key={holding.id ?? `${holding.account}-${holding.symbol}-${holding.name}`} className="hover:bg-[#fbfcfa]">
                     <td className="px-5 py-4">
                       <p className="font-bold">{holding.symbol}</p>
                       <p className="mt-0.5 text-xs text-[#77838f]">{holding.name}</p>
@@ -138,7 +176,9 @@ export function InvestmentsView() {
                     <td className="px-5 py-4 text-[#607080]">{holding.account}</td>
                     <td className="px-5 py-4 text-right font-semibold">{formatCurrency(holding.value)}</td>
                     <td className="px-5 py-4 text-right text-[#607080]">{holding.allocation.toFixed(1)}%</td>
-                    <td className="px-5 py-4 text-right font-semibold text-[#168467]">+{holding.gain.toFixed(1)}%</td>
+                    <td className={`px-5 py-4 text-right font-semibold ${holding.gain >= 0 ? "text-[#168467]" : "text-[#c84c58]"}`}>
+                      {holding.gain >= 0 ? "+" : ""}{holding.gain.toFixed(1)}%
+                    </td>
                   </tr>
                 ))}
               </tbody>
