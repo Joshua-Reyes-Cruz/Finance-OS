@@ -21,6 +21,7 @@ credit scores, trading, crypto wallets, multi-user households, or an AI chat.
 ```mermaid
 flowchart LR
   P[Plaid] --> N[Node + Vite]
+  C[Institution CSV] --> N
   N --> S[(SQLite)]
   N --> U[Finance dashboard]
 ```
@@ -156,6 +157,19 @@ created with a shorter request must be re-linked to request a longer window.
 Finance OS retains every transaction it receives; month and transaction views no
 longer impose a separate 24-month or 5,000-row history cap.
 
+The Transactions page includes an institution-level pipeline report. It shows
+whether history is ready, still preparing, stale, blocked by reauthentication,
+unsupported, or investment-only. **Refresh history** requests a Plaid refresh;
+one failing institution no longer prevents the remaining institutions from
+synchronizing.
+
+For institutions Plaid cannot support, select **Accounts → Add manual institution**.
+Finance OS detects common statement columns, lets you verify date/description/
+amount mappings and sign direction, previews normalized rows, and creates a
+manual local institution and account. The original CSV is not retained. Stable
+transaction IDs and deterministic fingerprints prevent the same statement from
+being imported twice. See [Transaction data and CSV imports](docs/TRANSACTION_DATA.md).
+
 Sync also runs when **Sync now** is selected and, while the local app is open,
 at the configured daily synchronization time.
 
@@ -169,8 +183,10 @@ at the configured daily synchronization time.
 - **Money Calendar:** backend-calculated daily transaction activity from the
   same reconciled SQLite rows as the monthly totals, complete month comparisons,
   and editable plans for future months
-- **Accounts:** every institution and account with balances and sync times
-- **Transactions:** searchable, filterable activity across connected accounts
+- **Accounts:** every institution and account with balances, sync times, Plaid
+  connection controls, and manual CSV institution setup
+- **Transactions:** searchable, filterable activity, institution-level Plaid
+  diagnostics, forced refresh, and source labels
 - **Spending:** category and month-over-month charts
 - **Investments:** holdings, allocation, gains, and 3%/7%/10% projections
 - **Planning:** adjustable contribution and one-time-investment scenarios
@@ -191,6 +207,8 @@ at the configured daily synchronization time.
 - API credentials are sent only from the local Node process to Plaid over HTTPS.
 - The browser never receives the Plaid Client ID, secret, or access token.
 - The hosted demo has no connection to the local database.
+- Manual CSV statements are parsed in the browser and sent only to the local
+  loopback API; the original file is not retained.
 
 Local-only software still depends on the security of the computer. Use full-disk
 encryption, a strong OS login, automatic security updates, and normal malware
@@ -211,6 +229,10 @@ cloud-synced or public folders without an intentional encrypted backup plan.
   Finance OS does not estimate or invent those deductions.
 - Recurring charges and holdings depend on what the selected Plaid Item and
   products make available.
+- Standard Plaid Transactions does not include investment transactions. Finance
+  OS imports investment holdings, while investment activity currently requires
+  a statement CSV; a dedicated Investments Transactions integration is future
+  work.
 - Cash forecasts are transparent baselines, not guarantees.
 - Investment paths are illustrative scenarios, not financial advice.
 - Sandbox confirms the software flow with fake data. Real institutions require
@@ -239,4 +261,5 @@ npm test
 
 `npm test` validates the hosted build, rendered routes, empty local state, token
 encryption, a mocked Plaid exchange, accounts, transactions, subscriptions,
-holdings, snapshots, and dashboard calculations.
+holdings, snapshots, delayed Plaid history, CSV deduplication, and dashboard
+calculations.

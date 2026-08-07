@@ -79,6 +79,7 @@ export type Transaction = {
   amount: number;
   pending?: boolean;
   paymentChannel?: string | null;
+  source?: "plaid" | "manual" | "demo";
   flowType?: "income" | "spending" | "transfer" | "other";
 };
 
@@ -178,6 +179,8 @@ export type FinancialProfile = {
 export type InstitutionDataCoverage = {
   id: string;
   institution: string;
+  source: "plaid" | "manual";
+  transactionState: string;
   accountCount: number;
   transactionCount: number;
   requestedHistoryDays: number | null;
@@ -218,10 +221,51 @@ export type SetupStatus = {
   connectedInstitutions: number;
   connectedAccounts: number;
   successfulSyncs: number;
+  partialSyncs: number;
   failedSyncs: number;
   lastSync: string | null;
   liveDataReady: boolean;
   dataMode: "demo" | "local-empty" | "local-live";
+};
+
+export type TransactionInstitutionDiagnostic = {
+  id: string;
+  institution: string;
+  source: "plaid" | "manual";
+  state:
+    | "ready"
+    | "ready_stale"
+    | "ready_empty"
+    | "waiting"
+    | "refreshing"
+    | "needs_attention"
+    | "unavailable"
+    | "investment_only"
+    | "error"
+    | "not_started"
+    | "initializing"
+    | "manual";
+  accountCount: number;
+  transactionCount: number;
+  oldestDate: string | null;
+  newestDate: string | null;
+  lastAttempt: string | null;
+  lastSuccessfulUpdate: string | null;
+  lastSyncedAt: string | null;
+  lastSyncStatus: string | null;
+  cursorPresent: boolean;
+  errorCode: string | null;
+  error: string | null;
+  recommendedAction: string;
+};
+
+export type TransactionDiagnostics = {
+  storedTransactions: number;
+  postedTransactions: number;
+  pendingTransactions: number;
+  oldestDate: string | null;
+  newestDate: string | null;
+  institutions: TransactionInstitutionDiagnostic[];
 };
 
 export type FinanceSnapshot = {

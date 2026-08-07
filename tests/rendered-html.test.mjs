@@ -108,3 +108,34 @@ test("renders the local historical coverage audit", async () => {
   assert.match(html, /Plaid maximum/);
   assert.match(html, /Net-worth observations/);
 });
+
+test("renders transaction diagnostics without account-creation controls", async () => {
+  const workerUrl = new URL("../dist/server/index.js", import.meta.url);
+  workerUrl.searchParams.set("transactions", `${process.pid}-${Date.now()}`);
+  const { default: worker } = await import(workerUrl.href);
+  const response = await worker.fetch(
+    new Request("http://localhost/transactions", { headers: { accept: "text/html" } }),
+    { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } },
+    { waitUntil() {}, passThroughOnException() {} },
+  );
+  const html = await response.text();
+  assert.equal(response.status, 200);
+  assert.match(html, /Transaction pipeline/);
+  assert.match(html, /Institutions reporting/);
+  assert.doesNotMatch(html, /Add a manual institution from CSV/);
+});
+
+test("renders manual institution setup on Accounts", async () => {
+  const workerUrl = new URL("../dist/server/index.js", import.meta.url);
+  workerUrl.searchParams.set("accounts", `${process.pid}-${Date.now()}`);
+  const { default: worker } = await import(workerUrl.href);
+  const response = await worker.fetch(
+    new Request("http://localhost/accounts?add=manual", { headers: { accept: "text/html" } }),
+    { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } },
+    { waitUntil() {}, passThroughOnException() {} },
+  );
+  const html = await response.text();
+  assert.equal(response.status, 200);
+  assert.match(html, /Add or update an institution/);
+  assert.match(html, /Add a manual institution from CSV/);
+});

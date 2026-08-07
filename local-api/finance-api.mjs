@@ -1,6 +1,7 @@
 import {
   createCipheriv,
   createDecipheriv,
+  createHash,
   randomBytes,
   randomUUID,
 } from "node:crypto";
@@ -47,10 +48,11 @@ const REAL_DATA_ACKNOWLEDGEMENT = "I_UNDERSTAND";
 const MAX_TRANSACTION_HISTORY_DAYS = 730;
 
 class FinanceApiError extends Error {
-  constructor(status, message) {
+  constructor(status, message, details = {}) {
     super(message);
     this.name = "FinanceApiError";
     this.status = status;
+    Object.assign(this, details);
   }
 }
 
@@ -171,6 +173,89 @@ function humanizeCategory(value) {
   return humanize(category);
 }
 
+function normalizeCategoryForStorage(value, description = "") {
+  const raw = String(value || "").trim();
+  const evidence = `${raw} ${description}`.toUpperCase();
+  if (evidence.includes("PAYROLL") || evidence.includes("INCOME") || evidence.includes("SALARY")) {
+    return "INCOME";
+  }
+  if (evidence.includes("TRANSFER") || evidence.includes("PAYMENT") || evidence.includes("INVEST")) {
+    return "TRANSFER";
+  }
+  if (evidence.includes("RENT") || evidence.includes("MORTGAGE") || evidence.includes("HOUSING")) {
+    return "RENT_AND_UTILITIES";
+  }
+  if (evidence.includes("GROCER")) return "FOOD_AND_DRINK_GROCERIES";
+  if (evidence.includes("DINING") || evidence.includes("RESTAURANT") || evidence.includes("FOOD")) {
+    return "FOOD_AND_DRINK";
+  }
+  if (evidence.includes("TRAVEL") || evidence.includes("AIRLINE") || evidence.includes("HOTEL")) {
+    return "TRAVEL";
+  }
+  if (evidence.includes("SHOPPING") || evidence.includes("MERCHANDISE")) {
+    return "GENERAL_MERCHANDISE";
+  }
+  if (evidence.includes("TRANSPORT") || evidence.includes("UBER") || evidence.includes("LYFT")) {
+    return "TRANSPORTATION";
+  }
+  if (evidence.includes("UTILITY") || evidence.includes("BILL")) return "BILLS";
+  if (evidence.includes("ENTERTAINMENT")) return "ENTERTAINMENT";
+  if (evidence.includes("MEDICAL") || evidence.includes("HEALTH")) return "MEDICAL";
+  if (evidence.includes("EDUCATION")) return "EDUCATION";
+  if (!raw) return "OTHER";
+  return raw
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "") || "OTHER";
+}
+
+function transactionStateFrom(errorCode, storedTransactions, lastSuccessfulUpdate) {
+  const code = String(errorCode || "").toUpperCase();
+  if (["ITEM_LOGIN_REQUIRED", "ITEM_LOCKED", "USER_SETUP_REQUIRED"].includes(code)) {
+    return "needs_attention";
+  }
+  if (["PRODUCTS_NOT_SUPPORTED", "PRODUCT_NOT_SUPPORTED", "INVALID_PRODUCT"].includes(code)) {
+    return "unavailable";
+  }
+  if (code && storedTransactions > 0) return "ready_stale";
+  if (["PRODUCT_NOT_READY", "TRANSACTIONS_NOT_READY"].includes(code)) return "waiting";
+  if (code) return "error";
+  if (storedTransactions > 0) return "ready";
+  return lastSuccessfulUpdate ? "ready_empty" : "waiting";
+}
+
+function transactionWarning(state, institutionName, error = null) {
+  if (error) {
+    return {
+      institution: institutionName,
+      code: error.plaidErrorCode || "PLAID_TRANSACTION_ERROR",
+      message: error.message,
+    };
+  }
+  if (state === "waiting") {
+    return {
+      institution: institutionName,
+      code: "HISTORY_PREPARING",
+      message: "Plaid is still preparing initial transaction history.",
+    };
+  }
+  if (state === "ready_empty") {
+    return {
+      institution: institutionName,
+      code: "NO_SUPPORTED_TRANSACTIONS",
+      message: "Plaid completed the update without returning supported transaction rows.",
+    };
+  }
+  if (state === "investment_only") {
+    return {
+      institution: institutionName,
+      code: "INVESTMENT_TRANSACTIONS_SEPARATE",
+      message: "Standard Plaid Transactions does not include investment activity.",
+    };
+  }
+  return null;
+}
+
 function accountType(row) {
   const type = String(row.type || "").toLowerCase();
   const subtype = String(row.subtype || "").toLowerCase();
@@ -282,7 +367,7 @@ async function readJsonBody(request) {
   let body = "";
   for await (const chunk of request) {
     body += chunk;
-    if (body.length > 1_000_000) {
+    if (body.length > 10_000_000) {
       throw new FinanceApiError(413, "The request is too large.");
     }
   }
@@ -429,8 +514,14 @@ export class LocalFinanceService {
         plaid_institution_id TEXT,
         name TEXT NOT NULL,
         encrypted_access_token TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'plaid',
         requested_history_days INTEGER,
         transactions_cursor TEXT,
+        transaction_sync_state TEXT NOT NULL DEFAULT 'not_started',
+        transaction_last_attempt_at TEXT,
+        transaction_last_successful_update TEXT,
+        transaction_error_code TEXT,
+        transaction_error TEXT,
         last_synced_at TEXT,
         created_at TEXT NOT NULL
       );
@@ -508,6 +599,17 @@ export class LocalFinanceService {
         error TEXT
       );
 
+      CREATE TABLE IF NOT EXISTS manual_imports (
+        id TEXT PRIMARY KEY,
+        institution_id TEXT NOT NULL REFERENCES institutions(id) ON DELETE CASCADE,
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        file_name TEXT,
+        row_count INTEGER NOT NULL,
+        imported_count INTEGER NOT NULL,
+        duplicate_count INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS local_metadata (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -523,6 +625,8 @@ export class LocalFinanceService {
         ON balance_snapshots(snapshot_date);
       CREATE INDEX IF NOT EXISTS ix_sync_history_completed
         ON sync_history(completed_at DESC);
+      CREATE INDEX IF NOT EXISTS ix_manual_imports_created
+        ON manual_imports(created_at DESC);
     `);
 
     const institutionColumns = new Set(
@@ -531,10 +635,19 @@ export class LocalFinanceService {
         .all()
         .map((column) => column.name),
     );
-    if (!institutionColumns.has("requested_history_days")) {
-      this.db.exec(
-        "ALTER TABLE institutions ADD COLUMN requested_history_days INTEGER",
-      );
+    const institutionMigrations = [
+      ["requested_history_days", "INTEGER"],
+      ["source", "TEXT NOT NULL DEFAULT 'plaid'"],
+      ["transaction_sync_state", "TEXT NOT NULL DEFAULT 'not_started'"],
+      ["transaction_last_attempt_at", "TEXT"],
+      ["transaction_last_successful_update", "TEXT"],
+      ["transaction_error_code", "TEXT"],
+      ["transaction_error", "TEXT"],
+    ];
+    for (const [column, definition] of institutionMigrations) {
+      if (!institutionColumns.has(column)) {
+        this.db.exec(`ALTER TABLE institutions ADD COLUMN ${column} ${definition}`);
+      }
     }
 
     const storedMode = this.db
@@ -639,7 +752,15 @@ export class LocalFinanceService {
         typeof body.error_message === "string"
           ? body.error_message
           : "Plaid rejected the request.";
-      throw new FinanceApiError(response.status >= 500 ? 502 : 400, `${message}${code}`);
+      throw new FinanceApiError(
+        response.status >= 500 ? 502 : 400,
+        `${message}${code}`,
+        {
+          plaidErrorCode: body.error_code || null,
+          plaidErrorType: body.error_type || null,
+          plaidRequestId: body.request_id || null,
+        },
+      );
     }
     return body;
   }
@@ -704,12 +825,14 @@ export class LocalFinanceService {
       .prepare(`
         INSERT INTO institutions (
           id, plaid_item_id, plaid_institution_id, name,
-          encrypted_access_token, requested_history_days, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          encrypted_access_token, source, requested_history_days,
+          transaction_sync_state, created_at
+        ) VALUES (?, ?, ?, ?, ?, 'plaid', ?, 'initializing', ?)
         ON CONFLICT(plaid_item_id) DO UPDATE SET
           plaid_institution_id = excluded.plaid_institution_id,
           name = excluded.name,
           encrypted_access_token = excluded.encrypted_access_token,
+          source = 'plaid',
           requested_history_days = excluded.requested_history_days
       `)
       .run(
@@ -722,18 +845,28 @@ export class LocalFinanceService {
         createdAt,
       );
 
-    const result = await this.syncInstitution(id);
-    // Plaid prepares initial transaction history asynchronously. Re-check in the
-    // background so a newly linked Item does not remain balance-only locally.
-    for (const delay of [15_000, 60_000, 180_000, 300_000]) {
+    try {
+      return await this.syncInstitution(id);
+    } finally {
+      // Plaid prepares initial transaction history asynchronously. Queue the
+      // catch-up even when the first attempt fails so a saved Item cannot become
+      // permanently balance-only.
+      this.scheduleTransactionCatchup(id);
+    }
+  }
+
+  scheduleTransactionCatchup(institutionId, delays = [15_000, 60_000, 180_000, 300_000]) {
+    for (const delay of delays) {
       const timer = setTimeout(() => {
-        void this.syncInstitution(id).catch((error) =>
-          console.error("[Finance OS] Historical transaction catch-up failed:", error?.message || error),
+        void this.syncInstitution(institutionId).catch((error) =>
+          console.error(
+            "[Finance OS] Historical transaction catch-up failed:",
+            error?.message || error,
+          ),
         );
       }, delay);
       timer.unref?.();
     }
-    return result;
   }
 
   syncAccounts(institutionId, accessToken) {
@@ -1031,6 +1164,15 @@ export class LocalFinanceService {
     if (!institution) {
       throw new FinanceApiError(404, "The connected institution was not found.");
     }
+    if (institution.source === "manual") {
+      return {
+        institutions: 0,
+        added: 0,
+        modified: 0,
+        removed: 0,
+        transactionState: "manual",
+      };
+    }
 
     const historyId = randomUUID();
     const startedAt = this.now().toISOString();
@@ -1045,37 +1187,138 @@ export class LocalFinanceService {
     try {
       const accessToken = this.decryptToken(institution.encrypted_access_token);
       await this.syncAccounts(institution.id, accessToken);
+      let itemTransactionStatus = null;
+      try {
+        const itemResponse = await this.plaidPost("/item/get", {
+          access_token: accessToken,
+        });
+        itemTransactionStatus = itemResponse.item?.status?.transactions ?? null;
+      } catch (error) {
+        console.warn(
+          "[Finance OS] Plaid Item transaction status is unavailable:",
+          error?.message || "Unknown error",
+        );
+      }
       const refreshedInstitution = this.db
         .prepare("SELECT * FROM institutions WHERE id = ?")
         .get(institution.id);
-      const transactionResult = await this.syncTransactions(
-        refreshedInstitution,
-        accessToken,
-      );
+      let transactionError = null;
+      let transactionResult = { added: 0, modified: 0, removed: 0 };
+      try {
+        transactionResult = await this.syncTransactions(
+          refreshedInstitution,
+          accessToken,
+        );
+      } catch (error) {
+        transactionError = error;
+      }
       await this.syncRecurring(institution.id, accessToken);
       await this.syncInvestments(institution.id, accessToken);
       this.captureBalanceSnapshots(institution.id);
 
       const completedAt = this.now().toISOString();
-      this.db
-        .prepare("UPDATE institutions SET last_synced_at = ? WHERE id = ?")
-        .run(completedAt, institution.id);
+      const coverage = this.db
+        .prepare(`
+          SELECT
+            COUNT(DISTINCT a.id) AS account_count,
+            COUNT(t.id) AS transaction_count,
+            SUM(
+              CASE
+                WHEN lower(a.type) IN ('depository', 'credit', 'loan') THEN 1
+                ELSE 0
+              END
+            ) AS transaction_account_count
+          FROM accounts a
+          LEFT JOIN transactions t ON t.account_id = a.id
+          WHERE a.institution_id = ?
+        `)
+        .get(institution.id);
+      const transactionCount = Number(coverage.transaction_count || 0);
+      const transactionAccountCount = Number(coverage.transaction_account_count || 0);
+      const lastSuccessfulUpdate =
+        itemTransactionStatus?.last_successful_update || null;
+      const transactionState =
+        Number(coverage.account_count || 0) > 0 && transactionAccountCount === 0
+          ? "investment_only"
+          : transactionStateFrom(
+              transactionError?.plaidErrorCode,
+              transactionCount,
+              lastSuccessfulUpdate,
+            );
+      const stateWarning = transactionWarning(
+        transactionState,
+        institution.name,
+        transactionError,
+      );
       this.db
         .prepare(`
-          UPDATE sync_history
-          SET completed_at = ?, status = 'succeeded',
-              added = ?, modified = ?, removed = ?
+          UPDATE institutions
+          SET last_synced_at = ?,
+              transaction_sync_state = ?,
+              transaction_last_attempt_at = ?,
+              transaction_last_successful_update = COALESCE(?, transaction_last_successful_update),
+              transaction_error_code = ?,
+              transaction_error = ?
           WHERE id = ?
         `)
         .run(
           completedAt,
+          transactionState,
+          completedAt,
+          lastSuccessfulUpdate,
+          transactionError?.plaidErrorCode || null,
+          transactionError
+            ? String(transactionError.message || "Transaction sync failed").slice(0, 500)
+            : null,
+          institution.id,
+        );
+      this.db
+        .prepare(`
+          UPDATE sync_history
+          SET completed_at = ?, status = ?,
+              added = ?, modified = ?, removed = ?, error = ?
+          WHERE id = ?
+        `)
+        .run(
+          completedAt,
+          stateWarning ? "partial" : "succeeded",
           transactionResult.added,
           transactionResult.modified,
           transactionResult.removed,
+          transactionError
+            ? String(transactionError.message || "Transaction sync failed").slice(0, 500)
+            : null,
           historyId,
         );
-      return { institutions: 1, ...transactionResult };
+      return {
+        institutions: 1,
+        ...transactionResult,
+        transactionCount,
+        transactionState,
+        warning: stateWarning,
+      };
     } catch (error) {
+      const transactionState = transactionStateFrom(
+        error?.plaidErrorCode,
+        0,
+        null,
+      );
+      this.db
+        .prepare(`
+          UPDATE institutions
+          SET transaction_sync_state = ?,
+              transaction_last_attempt_at = ?,
+              transaction_error_code = ?,
+              transaction_error = ?
+          WHERE id = ?
+        `)
+        .run(
+          transactionState,
+          this.now().toISOString(),
+          error?.plaidErrorCode || null,
+          String(error?.message || "Sync failed").slice(0, 500),
+          institution.id,
+        );
       this.db
         .prepare(`
           UPDATE sync_history
@@ -1093,21 +1336,393 @@ export class LocalFinanceService {
 
   async syncAll() {
     const institutions = this.db
-      .prepare("SELECT id FROM institutions ORDER BY created_at")
+      .prepare("SELECT id, name FROM institutions WHERE source = 'plaid' ORDER BY created_at")
       .all();
     const result = {
       institutions: institutions.length,
+      succeededInstitutions: 0,
+      attentionInstitutions: 0,
+      failedInstitutions: 0,
       added: 0,
       modified: 0,
       removed: 0,
+      failures: [],
     };
     for (const institution of institutions) {
-      const current = await this.syncInstitution(institution.id);
-      result.added += current.added;
-      result.modified += current.modified;
-      result.removed += current.removed;
+      try {
+        const current = await this.syncInstitution(institution.id);
+        result.added += current.added;
+        result.modified += current.modified;
+        result.removed += current.removed;
+        if (current.warning) {
+          result.attentionInstitutions += 1;
+          result.failures.push(current.warning);
+        } else {
+          result.succeededInstitutions += 1;
+        }
+      } catch (error) {
+        result.failedInstitutions += 1;
+        result.failures.push({
+          institution: institution.name,
+          code: error?.plaidErrorCode || "SYNC_FAILED",
+          message: String(error?.message || "Sync failed").slice(0, 500),
+        });
+      }
     }
     return result;
+  }
+
+  async refreshTransactions() {
+    const institutions = this.db
+      .prepare(`
+        SELECT id, name, encrypted_access_token
+        FROM institutions
+        WHERE source = 'plaid'
+        ORDER BY created_at
+      `)
+      .all();
+    const result = { requested: 0, failed: 0, failures: [] };
+    for (const institution of institutions) {
+      try {
+        const accessToken = this.decryptToken(institution.encrypted_access_token);
+        await this.plaidPost("/transactions/refresh", {
+          access_token: accessToken,
+        });
+        const attemptedAt = this.now().toISOString();
+        this.db
+          .prepare(`
+            UPDATE institutions
+            SET transaction_sync_state = 'refreshing',
+                transaction_last_attempt_at = ?,
+                transaction_error_code = NULL,
+                transaction_error = NULL
+            WHERE id = ?
+          `)
+          .run(attemptedAt, institution.id);
+        this.scheduleTransactionCatchup(institution.id, [5_000, 30_000, 90_000]);
+        result.requested += 1;
+      } catch (error) {
+        result.failed += 1;
+        result.failures.push({
+          institution: institution.name,
+          code: error?.plaidErrorCode || "REFRESH_FAILED",
+          message: String(error?.message || "Plaid refresh failed").slice(0, 500),
+        });
+        this.db
+          .prepare(`
+            UPDATE institutions
+            SET transaction_sync_state = ?,
+                transaction_last_attempt_at = ?,
+                transaction_error_code = ?,
+                transaction_error = ?
+            WHERE id = ?
+          `)
+          .run(
+            transactionStateFrom(error?.plaidErrorCode, 0, null),
+            this.now().toISOString(),
+            error?.plaidErrorCode || null,
+            String(error?.message || "Plaid refresh failed").slice(0, 500),
+            institution.id,
+          );
+      }
+    }
+    return result;
+  }
+
+  importManualTransactions(payload = {}) {
+    const institutionName = String(payload.institutionName || "").trim().slice(0, 120);
+    const accountName = String(payload.accountName || "").trim().slice(0, 120);
+    const accountKind = String(payload.accountType || "checking").toLowerCase();
+    const accountMask = String(payload.accountMask || "")
+      .replace(/\D/g, "")
+      .slice(-4) || null;
+    const rows = Array.isArray(payload.transactions) ? payload.transactions : [];
+    if (!institutionName || !accountName) {
+      throw new FinanceApiError(400, "Institution and account names are required.");
+    }
+    if (!rows.length) {
+      throw new FinanceApiError(400, "The CSV did not contain any importable transactions.");
+    }
+    if (rows.length > 20_000) {
+      throw new FinanceApiError(413, "Import one statement with at most 20,000 rows at a time.");
+    }
+
+    const accountKinds = {
+      checking: ["depository", "checking"],
+      savings: ["depository", "savings"],
+      credit: ["credit", "credit card"],
+      investment: ["investment", "brokerage"],
+      loan: ["loan", "other"],
+      other: ["other", "other"],
+    };
+    const [type, subtype] = accountKinds[accountKind] ?? accountKinds.other;
+    const now = this.now().toISOString();
+    let institution = this.db
+      .prepare(`
+        SELECT id
+        FROM institutions
+        WHERE source = 'manual' AND lower(name) = lower(?)
+        ORDER BY created_at
+        LIMIT 1
+      `)
+      .get(institutionName);
+    if (!institution) {
+      const id = randomUUID();
+      this.db
+        .prepare(`
+          INSERT INTO institutions (
+            id, plaid_item_id, plaid_institution_id, name,
+            encrypted_access_token, source, requested_history_days,
+            transaction_sync_state, transaction_last_attempt_at,
+            last_synced_at, created_at
+          ) VALUES (?, ?, NULL, ?, 'manual', 'manual', NULL, 'manual', ?, ?, ?)
+        `)
+        .run(id, `manual:${id}`, institutionName, now, now, now);
+      institution = { id };
+    }
+
+    let account = this.db
+      .prepare(`
+        SELECT id
+        FROM accounts
+        WHERE institution_id = ?
+          AND lower(name) = lower(?)
+          AND COALESCE(mask, '') = COALESCE(?, '')
+        LIMIT 1
+      `)
+      .get(institution.id, accountName, accountMask);
+    const hasBalance =
+      payload.currentBalance !== null &&
+      payload.currentBalance !== undefined &&
+      String(payload.currentBalance).trim() !== "";
+    if (hasBalance && !Number.isFinite(Number(payload.currentBalance))) {
+      throw new FinanceApiError(400, "Current balance must be a number when provided.");
+    }
+    const balance = hasBalance ? numberFrom(payload.currentBalance, 0) : 0;
+    if (!account) {
+      const id = randomUUID();
+      this.db
+        .prepare(`
+          INSERT INTO accounts (
+            id, institution_id, name, official_name, mask, type, subtype,
+            current_balance, available_balance, credit_limit, currency,
+            last_synced_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 'USD', ?)
+        `)
+        .run(
+          id,
+          institution.id,
+          accountName,
+          `${institutionName} ${accountName}`,
+          accountMask,
+          type,
+          subtype,
+          balance,
+          now,
+        );
+      account = { id };
+    } else {
+      this.db
+        .prepare(`
+          UPDATE accounts
+          SET type = ?, subtype = ?,
+              current_balance = CASE WHEN ? = 1 THEN ? ELSE current_balance END,
+              last_synced_at = ?
+          WHERE id = ?
+        `)
+        .run(type, subtype, hasBalance ? 1 : 0, balance, now, account.id);
+    }
+
+    const insert = this.db.prepare(`
+      INSERT INTO transactions (
+        id, account_id, name, merchant_name, amount, category_primary,
+        category_detailed, payment_channel, date, pending, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, NULL, 'csv', ?, 0, ?)
+      ON CONFLICT(id) DO NOTHING
+    `);
+    const occurrences = new Map();
+    let imported = 0;
+    let duplicates = 0;
+    this.db.exec("BEGIN");
+    try {
+      for (const row of rows) {
+        const date = String(row?.date || "").trim();
+        const description = String(row?.description || "Transaction").trim().slice(0, 300);
+        const amount = Number(row?.amount);
+        if (
+          !/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(date) ||
+          Number.isNaN(parseDate(date).getTime()) ||
+          isoDate(parseDate(date)) !== date ||
+          !Number.isFinite(amount) ||
+          !description
+        ) {
+          throw new FinanceApiError(
+            400,
+            "Every imported row needs an ISO date, description, and numeric amount.",
+          );
+        }
+        const normalizedAmount = Math.round(amount * 100) / 100;
+        const sourceId = String(row?.sourceId || "").trim();
+        const duplicateKey = `${date}|${description.toLowerCase()}|${normalizedAmount.toFixed(2)}`;
+        const occurrence = occurrences.get(duplicateKey) ?? 0;
+        occurrences.set(duplicateKey, occurrence + 1);
+        const fingerprint = sourceId
+          ? `${institution.id}|${account.id}|${sourceId}`
+          : `${institution.id}|${account.id}|${duplicateKey}|${occurrence}`;
+        const id = `manual:${createHash("sha256").update(fingerprint).digest("hex").slice(0, 40)}`;
+        const result = insert.run(
+          id,
+          account.id,
+          description,
+          description,
+          normalizedAmount,
+          normalizeCategoryForStorage(row?.category, description),
+          date,
+          now,
+        );
+        if (Number(result.changes || 0) > 0) imported += 1;
+        else duplicates += 1;
+      }
+      const importId = randomUUID();
+      this.db
+        .prepare(`
+          INSERT INTO manual_imports (
+            id, institution_id, account_id, file_name, row_count,
+            imported_count, duplicate_count, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          importId,
+          institution.id,
+          account.id,
+          String(payload.fileName || "statement.csv").slice(0, 240),
+          rows.length,
+          imported,
+          duplicates,
+          now,
+        );
+      this.db
+        .prepare(`
+          UPDATE institutions
+          SET last_synced_at = ?, transaction_last_attempt_at = ?
+          WHERE id = ?
+        `)
+        .run(now, now, institution.id);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    this.captureBalanceSnapshots(institution.id);
+    return {
+      institution: institutionName,
+      account: accountName,
+      rows: rows.length,
+      imported,
+      duplicates,
+      transactionCount: Number(
+        this.db
+          .prepare("SELECT COUNT(*) AS count FROM transactions WHERE account_id = ?")
+          .get(account.id).count || 0,
+      ),
+    };
+  }
+
+  getTransactionDiagnostics() {
+    const summary = this.db
+      .prepare(`
+        SELECT
+          COUNT(*) AS transaction_count,
+          SUM(CASE WHEN pending = 0 THEN 1 ELSE 0 END) AS posted_count,
+          SUM(CASE WHEN pending = 1 THEN 1 ELSE 0 END) AS pending_count,
+          MIN(date) AS oldest_date,
+          MAX(date) AS newest_date
+        FROM transactions
+      `)
+      .get();
+    const institutions = this.db
+      .prepare(`
+        SELECT
+          i.id,
+          i.name,
+          i.source,
+          i.transaction_sync_state,
+          i.transaction_last_attempt_at,
+          i.transaction_last_successful_update,
+          i.transaction_error_code,
+          i.transaction_error,
+          i.last_synced_at,
+          i.transactions_cursor,
+          COUNT(DISTINCT a.id) AS account_count,
+          COUNT(t.id) AS transaction_count,
+          MIN(t.date) AS oldest_date,
+          MAX(t.date) AS newest_date,
+          (
+            SELECT sh.status
+            FROM sync_history sh
+            WHERE sh.institution_id = i.id
+            ORDER BY sh.started_at DESC
+            LIMIT 1
+          ) AS last_sync_status,
+          (
+            SELECT sh.error
+            FROM sync_history sh
+            WHERE sh.institution_id = i.id
+            ORDER BY sh.started_at DESC
+            LIMIT 1
+          ) AS last_sync_error
+        FROM institutions i
+        LEFT JOIN accounts a ON a.institution_id = i.id
+        LEFT JOIN transactions t ON t.account_id = a.id
+        GROUP BY i.id
+        ORDER BY i.source, i.name
+      `)
+      .all()
+      .map((row) => {
+        const state = row.source === "manual"
+          ? "manual"
+          : row.transaction_sync_state || "not_started";
+        const actions = {
+          ready: "Transactions are stored locally and available to the table.",
+          ready_stale: "Stored transactions remain visible, but the latest Plaid update failed. Review the code below before relying on freshness.",
+          ready_empty: "Plaid completed an update but returned no supported transaction rows.",
+          waiting: "Plaid is still preparing history. Request a refresh, keep Finance OS open, and sync again.",
+          refreshing: "Plaid accepted a refresh request. Finance OS will retry automatically.",
+          needs_attention: "This Plaid connection needs to be repaired or reauthenticated.",
+          unavailable: "Plaid does not provide Transactions for this connection. Use a CSV import.",
+          investment_only: "This institution contains investment accounts. Standard Plaid Transactions does not include investment activity; use a statement CSV for now.",
+          error: "Plaid returned an institution-specific error. The code below identifies the next action.",
+          not_started: "No transaction synchronization has completed yet.",
+          initializing: "The connection was saved and initial history is being prepared.",
+          manual: "Transactions came from a local CSV import and do not sync automatically.",
+        };
+        return {
+          id: row.id,
+          institution: row.name,
+          source: row.source || "plaid",
+          state,
+          accountCount: Number(row.account_count || 0),
+          transactionCount: Number(row.transaction_count || 0),
+          oldestDate: row.oldest_date || null,
+          newestDate: row.newest_date || null,
+          lastAttempt: row.transaction_last_attempt_at || null,
+          lastSuccessfulUpdate: row.transaction_last_successful_update || null,
+          lastSyncedAt: row.last_synced_at || null,
+          lastSyncStatus: row.last_sync_status || null,
+          cursorPresent: Boolean(row.transactions_cursor),
+          errorCode: row.transaction_error_code || null,
+          error: row.transaction_error || row.last_sync_error || null,
+          recommendedAction: actions[state] || actions.error,
+        };
+      });
+    return {
+      storedTransactions: Number(summary.transaction_count || 0),
+      postedTransactions: Number(summary.posted_count || 0),
+      pendingTransactions: Number(summary.pending_count || 0),
+      oldestDate: summary.oldest_date || null,
+      newestDate: summary.newest_date || null,
+      institutions,
+    };
   }
 
   getDataCoverage() {
@@ -1138,6 +1753,8 @@ export class LocalFinanceService {
         SELECT
           i.id,
           i.name,
+          i.source,
+          i.transaction_sync_state,
           i.requested_history_days,
           COUNT(DISTINCT a.id) AS account_count,
           COUNT(t.id) AS transaction_count,
@@ -1147,13 +1764,15 @@ export class LocalFinanceService {
         FROM institutions i
         LEFT JOIN accounts a ON a.institution_id = i.id
         LEFT JOIN transactions t ON t.account_id = a.id
-        GROUP BY i.id, i.name, i.requested_history_days
+        GROUP BY i.id, i.name, i.source, i.transaction_sync_state, i.requested_history_days
         ORDER BY i.name
       `)
       .all()
       .map((row) => ({
         id: row.id,
         institution: row.name,
+        source: row.source || "plaid",
+        transactionState: row.transaction_sync_state || "not_started",
         accountCount: Number(row.account_count || 0),
         transactionCount: Number(row.transaction_count || 0),
         requestedHistoryDays:
@@ -1209,6 +1828,16 @@ export class LocalFinanceService {
         .prepare("SELECT COUNT(*) AS count FROM sync_history WHERE status = 'failed'")
         .get().count,
     );
+    const partialSyncs = Number(
+      this.db
+        .prepare("SELECT COUNT(*) AS count FROM sync_history WHERE status = 'partial'")
+        .get().count,
+    );
+    const manualInstitutions = Number(
+      this.db
+        .prepare("SELECT COUNT(*) AS count FROM institutions WHERE source = 'manual'")
+        .get().count,
+    );
     const last = this.db
       .prepare(`
         SELECT completed_at
@@ -1219,10 +1848,9 @@ export class LocalFinanceService {
       `)
       .get();
     const liveDataReady =
-      this.plaidConfigured &&
       connectedInstitutions > 0 &&
       connectedAccounts > 0 &&
-      successfulSyncs > 0;
+      (successfulSyncs > 0 || partialSyncs > 0 || manualInstitutions > 0);
     return {
       apiReady: true,
       databaseReady: true,
@@ -1240,6 +1868,7 @@ export class LocalFinanceService {
       connectedInstitutions,
       connectedAccounts,
       successfulSyncs,
+      partialSyncs,
       failedSyncs,
       lastSync: formatTimestamp(last?.completed_at, this.timeZone),
       liveDataReady,
@@ -1267,7 +1896,8 @@ export class LocalFinanceService {
           t.*,
           a.name AS account_name,
           a.mask AS account_mask,
-          i.name AS institution_name
+          i.name AS institution_name,
+          i.source AS institution_source
         FROM transactions t
         JOIN accounts a ON a.id = t.account_id
         JOIN institutions i ON i.id = a.institution_id
@@ -1982,6 +2612,7 @@ export class LocalFinanceService {
       amount: numberFrom(row.amount),
       pending: Boolean(row.pending),
       paymentChannel: row.payment_channel ?? null,
+      source: row.institution_source === "manual" ? "manual" : "plaid",
       flowType: isTransfer(row)
         ? "transfer"
         : isIncome(row)
@@ -2093,7 +2724,9 @@ export class LocalFinanceService {
     const check = async () => {
       if (!this.plaidConfigured) return;
       const institutions = Number(
-        this.db.prepare("SELECT COUNT(*) AS count FROM institutions").get().count,
+        this.db
+          .prepare("SELECT COUNT(*) AS count FROM institutions WHERE source = 'plaid'")
+          .get().count,
       );
       if (institutions === 0) return;
 
@@ -2212,6 +2845,9 @@ async function routeRequest(service, request, response) {
   if (method === "GET" && url.pathname === "/api/transactions") {
     return jsonResponse(response, 200, service.searchTransactions(url));
   }
+  if (method === "GET" && url.pathname === "/api/transactions/diagnostics") {
+    return jsonResponse(response, 200, service.getTransactionDiagnostics());
+  }
   if (method === "GET" && url.pathname === "/api/calendar") {
     return jsonResponse(
       response,
@@ -2251,6 +2887,13 @@ async function routeRequest(service, request, response) {
   }
   if (method === "POST" && url.pathname === "/api/sync/plaid") {
     return jsonResponse(response, 200, await service.syncAll());
+  }
+  if (method === "POST" && url.pathname === "/api/transactions/refresh") {
+    return jsonResponse(response, 200, await service.refreshTransactions());
+  }
+  if (method === "POST" && url.pathname === "/api/manual/import") {
+    const body = await readJsonBody(request);
+    return jsonResponse(response, 200, service.importManualTransactions(body));
   }
   return jsonResponse(response, 404, {
     title: "Finance OS endpoint not found.",
@@ -2294,6 +2937,10 @@ export function localFinanceApi(env = process.env) {
                 ? error.message
                 : "Finance OS could not complete the request.",
             status,
+            code:
+              error instanceof FinanceApiError
+                ? error.plaidErrorCode || null
+                : null,
           });
         }
       });

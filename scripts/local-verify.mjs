@@ -12,6 +12,7 @@ try {
   const health = await getJson("/health");
   const setup = await getJson("/api/setup/status");
   const snapshot = await getJson("/api/dashboard");
+  const diagnostics = await getJson("/api/transactions/diagnostics");
 
   console.log(`Local app: ${health.status}`);
   console.log(`SQLite: ${setup.databaseReady ? "ready" : "not ready"}`);
@@ -22,7 +23,14 @@ try {
   console.log(`Institutions: ${setup.connectedInstitutions}`);
   console.log(`Accounts: ${setup.connectedAccounts}`);
   console.log(`Successful syncs: ${setup.successfulSyncs}`);
+  console.log(`Partial syncs: ${setup.partialSyncs}`);
   console.log(`Data mode: ${setup.dataMode}`);
+  console.log(`Transactions stored: ${diagnostics.storedTransactions}`);
+  for (const institution of diagnostics.institutions) {
+    console.log(
+      `Transaction source: ${institution.institution} · ${institution.state} · ${institution.transactionCount} rows${institution.errorCode ? ` · ${institution.errorCode}` : ""}`,
+    );
+  }
   console.log(`Dashboard metrics: ${snapshot.metrics.length}`);
 } catch {
   console.error(

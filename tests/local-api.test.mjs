@@ -229,6 +229,9 @@ test("Plaid exchange, sync, encryption, and dashboard calculations work together
       added: 3,
       modified: 0,
       removed: 0,
+      transactionCount: 3,
+      transactionState: "ready",
+      warning: null,
     });
     assert.equal(status.dataMode, "local-live");
     assert.equal(status.connectionMode, "sandbox");
@@ -369,6 +372,219 @@ test("real mode remains locked without the exact safety acknowledgement", () => 
     assert.equal(status.connectionMode, "real");
     assert.equal(status.realDataAcknowledged, false);
     assert.equal(status.plaidConfigured, false);
+  } finally {
+    service.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a Plaid item can finish account sync while transaction history is still preparing", async () => {
+  const directory = mkdtempSync(resolve(tmpdir(), "finance-os-waiting-"));
+  const requests = [];
+  const service = new LocalFinanceService({
+    env: testEnvironment(),
+    databasePath: resolve(directory, "finance.db"),
+    keyPath: resolve(directory, "token.key"),
+    now: () => fixedNow,
+    fetchImpl: async (url, options) => {
+      const path = new URL(url).pathname;
+      requests.push(path);
+      const body = JSON.parse(options.body);
+      assert.equal(body.client_id, "sandbox-client");
+      assert.equal(body.secret, "sandbox-secret");
+      if (path === "/item/public_token/exchange") {
+        return Response.json({ access_token: "access-waiting", item_id: "item-waiting" });
+      }
+      if (path === "/item/get") {
+        return Response.json({
+          item: {
+            institution_id: "ins_waiting",
+            status: { transactions: { last_successful_update: null } },
+          },
+        });
+      }
+      if (path === "/institutions/get_by_id") {
+        return Response.json({ institution: { name: "History Preparing Bank" } });
+      }
+      if (path === "/accounts/get") {
+        return Response.json({
+          accounts: [{
+            account_id: "checking-waiting",
+            name: "Checking",
+            mask: "5555",
+            type: "depository",
+            subtype: "checking",
+            balances: { current: 1200, available: 1150, iso_currency_code: "USD" },
+          }],
+        });
+      }
+      if (path === "/transactions/sync") {
+        return Response.json({
+          error_type: "PRODUCT_ERROR",
+          error_code: "PRODUCT_NOT_READY",
+          error_message: "Initial transaction history is still being prepared.",
+          request_id: "request-waiting",
+        }, { status: 400 });
+      }
+      if (path === "/transactions/refresh") {
+        return Response.json({ request_id: "request-refresh" });
+      }
+      if (path === "/transactions/recurring/get") {
+        return Response.json({ outflow_streams: [] });
+      }
+      if (path === "/investments/holdings/get") {
+        return Response.json({ holdings: [], securities: [] });
+      }
+      return Response.json({ error_message: `Missing fixture for ${path}` }, { status: 404 });
+    },
+  });
+  service.scheduleTransactionCatchup = () => {};
+
+  try {
+    const result = await service.exchangePublicToken("public-waiting");
+    const status = service.getSetupStatus();
+    const diagnostics = service.getTransactionDiagnostics();
+
+    assert.equal(result.transactionState, "waiting");
+    assert.equal(result.transactionCount, 0);
+    assert.equal(result.warning.code, "PRODUCT_NOT_READY");
+    assert.equal(status.connectedAccounts, 1);
+    assert.equal(status.partialSyncs, 1);
+    assert.equal(status.failedSyncs, 0);
+    assert.equal(status.dataCoverage.storedTransactions, 0);
+    assert.equal(diagnostics.institutions[0].state, "waiting");
+    assert.equal(diagnostics.institutions[0].errorCode, "PRODUCT_NOT_READY");
+    assert.match(diagnostics.institutions[0].recommendedAction, /still preparing history/i);
+
+    const refreshed = await service.refreshTransactions();
+    assert.equal(refreshed.requested, 1);
+    assert.equal(refreshed.failed, 0);
+    assert.equal(service.getTransactionDiagnostics().institutions[0].state, "refreshing");
+    assert.ok(requests.includes("/transactions/refresh"));
+  } finally {
+    service.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("manual CSV rows create a local institution and remain idempotent on re-import", () => {
+  const directory = mkdtempSync(resolve(tmpdir(), "finance-os-manual-"));
+  const service = new LocalFinanceService({
+    env: { FINANCE_OS_AUTO_SYNC: "false", FINANCE_OS_TIME_ZONE: "UTC" },
+    databasePath: resolve(directory, "finance.db"),
+    keyPath: resolve(directory, "token.key"),
+    now: () => fixedNow,
+  });
+  const statement = {
+    institutionName: "CSV Community Bank",
+    accountName: "Primary Checking",
+    accountType: "checking",
+    accountMask: "7788",
+    currentBalance: 4200,
+    fileName: "checking-july.csv",
+    transactions: [
+      {
+        date: "2026-07-01",
+        description: "Example Payroll",
+        amount: 2500,
+        category: "Income",
+        sourceId: "pay-001",
+      },
+      {
+        date: "2026-07-02",
+        description: "Chipotle",
+        amount: -24.75,
+        category: "Dining",
+        sourceId: "food-001",
+      },
+      {
+        date: "2026-07-03",
+        description: "Electric Utility",
+        amount: -110,
+        category: "Bills",
+      },
+    ],
+  };
+
+  try {
+    const first = service.importManualTransactions(statement);
+    const second = service.importManualTransactions(statement);
+    const diagnostics = service.getTransactionDiagnostics();
+    const snapshot = service.getSnapshot();
+    const calendar = service.getCalendarMonth("2026-07");
+    const status = service.getSetupStatus();
+
+    assert.equal(first.imported, 3);
+    assert.equal(first.duplicates, 0);
+    assert.equal(second.imported, 0);
+    assert.equal(second.duplicates, 3);
+    assert.equal(second.transactionCount, 3);
+    assert.equal(diagnostics.storedTransactions, 3);
+    assert.equal(diagnostics.institutions[0].source, "manual");
+    assert.equal(diagnostics.institutions[0].state, "manual");
+    assert.equal(diagnostics.institutions[0].transactionCount, 3);
+    assert.equal(status.dataMode, "local-live");
+    assert.equal(status.connectedInstitutions, 1);
+    assert.equal(status.connectedAccounts, 1);
+    assert.equal(snapshot.accounts[0].balance, 4200);
+    assert.equal(snapshot.transactions.length, 3);
+    assert.ok(snapshot.transactions.every((transaction) => transaction.source === "manual"));
+    assert.equal(snapshot.metrics.find((item) => item.id === "income").value, 2500);
+    assert.equal(snapshot.metrics.find((item) => item.id === "spending").value, 134.75);
+    assert.equal(calendar.transactions.length, 3);
+    assert.equal(calendar.days.find((day) => day.date === "2026-07-02").spending, 24.75);
+  } finally {
+    service.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("sync all continues after one institution fails", async () => {
+  const directory = mkdtempSync(resolve(tmpdir(), "finance-os-multi-sync-"));
+  const service = new LocalFinanceService({
+    env: testEnvironment(),
+    databasePath: resolve(directory, "finance.db"),
+    keyPath: resolve(directory, "token.key"),
+    now: () => fixedNow,
+  });
+  const insert = service.db.prepare(`
+    INSERT INTO institutions (
+      id, plaid_item_id, name, encrypted_access_token, source, created_at
+    ) VALUES (?, ?, ?, ?, 'plaid', ?)
+  `);
+  insert.run("bank-failing", "item-failing", "Failing Bank", service.encryptToken("token-failing"), "2026-07-29T10:00:00.000Z");
+  insert.run("bank-ready", "item-ready", "Ready Bank", service.encryptToken("token-ready"), "2026-07-29T11:00:00.000Z");
+  const attempted = [];
+  service.syncInstitution = async (institutionId) => {
+    attempted.push(institutionId);
+    if (institutionId === "bank-failing") {
+      throw Object.assign(new Error("Login required"), {
+        plaidErrorCode: "ITEM_LOGIN_REQUIRED",
+      });
+    }
+    return {
+      institutions: 1,
+      added: 7,
+      modified: 2,
+      removed: 1,
+      warning: null,
+    };
+  };
+
+  try {
+    const result = await service.syncAll();
+    assert.deepEqual(attempted, ["bank-failing", "bank-ready"]);
+    assert.equal(result.institutions, 2);
+    assert.equal(result.succeededInstitutions, 1);
+    assert.equal(result.failedInstitutions, 1);
+    assert.equal(result.added, 7);
+    assert.equal(result.modified, 2);
+    assert.equal(result.removed, 1);
+    assert.deepEqual(result.failures, [{
+      institution: "Failing Bank",
+      code: "ITEM_LOGIN_REQUIRED",
+      message: "Login required",
+    }]);
   } finally {
     service.close();
     rmSync(directory, { recursive: true, force: true });

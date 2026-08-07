@@ -1,7 +1,12 @@
 "use client";
 
-import { Building2, CreditCard, Landmark, RefreshCw, TrendingUp } from "lucide-react";
+import { Building2, CreditCard, FileUp, Landmark, RefreshCw, TrendingUp } from "lucide-react";
+import { useSearchParams } from "next/navigation";
+import { useState } from "react";
 import { FinanceShell } from "@/components/finance-shell";
+import { ManualCsvImport } from "@/components/manual-csv-import";
+import { PlaidConnectButton } from "@/components/plaid-connect-button";
+import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { useFinanceData } from "@/lib/use-finance-data";
 import { cn, formatCurrency } from "@/lib/utils";
@@ -10,7 +15,11 @@ const accountTypeIcon = (type: string) =>
   type === "Credit card" ? CreditCard : ["Brokerage", "401(k)", "HSA", "Roth IRA"].includes(type) ? TrendingUp : Landmark;
 
 export function AccountsView() {
-  const { data } = useFinanceData();
+  const searchParams = useSearchParams();
+  const { data, refetch } = useFinanceData();
+  const [showManualImport, setShowManualImport] = useState(
+    searchParams.get("add") === "manual",
+  );
   const institutions = Array.from(new Set(data.accounts.map((account) => account.institution)));
 
   return (
@@ -27,6 +36,30 @@ export function AccountsView() {
           </Card>
         ))}
       </div>
+
+      <Card className="mt-4 flex flex-col gap-4 p-5 lg:flex-row lg:items-center lg:justify-between">
+        <div>
+          <h2 className="text-lg font-semibold">Add or update an institution</h2>
+          <p className="mt-1 max-w-2xl text-xs leading-5 text-[#71808e]">
+            Use Plaid for automatic balances and transaction updates. If an institution is unsupported, create a manual account from its CSV statement.
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <PlaidConnectButton />
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setShowManualImport((value) => !value)}
+          >
+            <FileUp className="size-4" />
+            {showManualImport ? "Close manual setup" : "Add manual institution"}
+          </Button>
+        </div>
+      </Card>
+
+      {showManualImport ? (
+        <ManualCsvImport onImported={async () => { await refetch(); }} />
+      ) : null}
 
       <div className="mt-5 space-y-5">
         {institutions.map((institution) => (
