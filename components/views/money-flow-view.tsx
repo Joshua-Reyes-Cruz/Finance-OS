@@ -75,7 +75,7 @@ export function MoneyFlowView() {
           <div>
             <p className="text-xs font-semibold uppercase tracking-[0.13em] text-[#6e7a89]">Historical ledger</p>
             <h2 className="mt-1 text-lg font-semibold">Choose any synced month</h2>
-            <p className="mt-1 text-xs text-[#74808d]">Up to 24 months are shown when Plaid supplies that history.</p>
+            <p className="mt-1 text-xs text-[#74808d]">Every locally stored month is available when Plaid supplies that history.</p>
           </div>
           <select
             className="h-10 rounded-lg border bg-white px-3 text-sm font-semibold text-[#10233f]"

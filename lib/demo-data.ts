@@ -1,5 +1,50 @@
-import type { FinanceSnapshot } from "./types";
+import type { FinanceSnapshot, MoneyFlow, SpendingCategory } from "./types";
 import { buildInvestmentProjection } from "./planning";
+
+const demoSpendingCategories: SpendingCategory[] = [
+  { name: "Housing", amount: 2180, color: "#168467" },
+  { name: "Dining", amount: 920, color: "#2d6f9f" },
+  { name: "Travel", amount: 680, color: "#d8893b" },
+  { name: "Shopping", amount: 540, color: "#8a62a5" },
+  { name: "Groceries", amount: 460, color: "#4b9c7f" },
+  { name: "Transportation", amount: 280, color: "#637b93" },
+  { name: "Bills", amount: 180, color: "#b8c1c7" },
+];
+
+function demoMoneyFlow(
+  month: string,
+  periodLabel: string,
+  externalIncome: number,
+  actualSpending: number,
+  transactionCount: number,
+): MoneyFlow {
+  const categoryScale = actualSpending / 5240;
+  return {
+    month,
+    periodLabel,
+    externalIncome,
+    actualSpending,
+    netRetained: externalIncome - actualSpending,
+    internalTransfers: 1750,
+    matchedTransferCount: 2,
+    reviewTransferCount: 0,
+    classificationCoverage: 100,
+    transactionCount,
+    categories: demoSpendingCategories.map((category) => ({
+      ...category,
+      amount: Math.round(category.amount * categoryScale * 100) / 100,
+    })),
+  };
+}
+
+const demoMoneyFlowHistory = [
+  demoMoneyFlow("2026-07", "July 2026", 7860, 5240, 42),
+  demoMoneyFlow("2026-06", "June 2026", 7790, 5090, 39),
+  demoMoneyFlow("2026-05", "May 2026", 8120, 5310, 45),
+  demoMoneyFlow("2026-04", "April 2026", 7640, 4920, 38),
+  demoMoneyFlow("2026-03", "March 2026", 7320, 4680, 36),
+  demoMoneyFlow("2026-02", "February 2026", 7140, 4540, 35),
+];
 
 export const demoSnapshot: FinanceSnapshot = {
   asOf: "Jul 28, 6:42 AM",
@@ -19,39 +64,8 @@ export const demoSnapshot: FinanceSnapshot = {
     { month: "Jun", income: 7790, spending: 5090 },
     { month: "Jul", income: 7860, spending: 5240 },
   ],
-  moneyFlow: {
-    month: "2026-07",
-    periodLabel: "July 2026",
-    externalIncome: 7860,
-    actualSpending: 5240,
-    netRetained: 2620,
-    internalTransfers: 6110,
-    matchedTransferCount: 5,
-    reviewTransferCount: 1,
-    classificationCoverage: 98.7,
-    transactionCount: 19,
-    categories: [],
-  },
-  moneyFlowHistory: [
-    ["2026-07", "July 2026", 7860, 5240],
-    ["2026-06", "June 2026", 7790, 5090],
-    ["2026-05", "May 2026", 8120, 5310],
-    ["2026-04", "April 2026", 7640, 4920],
-    ["2026-03", "March 2026", 7320, 4680],
-    ["2026-02", "February 2026", 7140, 4540],
-  ].map(([month, periodLabel, externalIncome, actualSpending]) => ({
-    month: String(month),
-    periodLabel: String(periodLabel),
-    externalIncome: Number(externalIncome),
-    actualSpending: Number(actualSpending),
-    netRetained: Number(externalIncome) - Number(actualSpending),
-    internalTransfers: 0,
-    matchedTransferCount: 0,
-    reviewTransferCount: 0,
-    classificationCoverage: 100,
-    transactionCount: 0,
-    categories: [],
-  })),
+  moneyFlow: demoMoneyFlowHistory[0],
+  moneyFlowHistory: demoMoneyFlowHistory,
   netWorthHistory: [
     { date: "2025-08-01", label: "Aug", assets: 84500, liabilities: 5600, netWorth: 78900, source: "observed" },
     { date: "2025-09-01", label: "Sep", assets: 87250, liabilities: 5440, netWorth: 81810, source: "observed" },
@@ -80,15 +94,7 @@ export const demoSnapshot: FinanceSnapshot = {
     monthlyContribution: 1750,
     years: 10,
   }),
-  categories: [
-    { name: "Housing", amount: 2180, color: "#168467" },
-    { name: "Dining", amount: 920, color: "#2d6f9f" },
-    { name: "Travel", amount: 680, color: "#d8893b" },
-    { name: "Shopping", amount: 540, color: "#8a62a5" },
-    { name: "Groceries", amount: 460, color: "#4b9c7f" },
-    { name: "Transportation", amount: 280, color: "#637b93" },
-    { name: "Bills", amount: 180, color: "#b8c1c7" },
-  ],
+  categories: demoSpendingCategories,
   transactions: [
     { id: "txn-1", merchant: "Microsoft Payroll", category: "Income", account: "Capital One Checking •• 8821", date: "Jul 26, 2026", amount: 3930 },
     { id: "txn-2", merchant: "1075 Lenora", category: "Housing", account: "Chase Checking •• 1034", date: "Jul 25, 2026", amount: -2180 },
