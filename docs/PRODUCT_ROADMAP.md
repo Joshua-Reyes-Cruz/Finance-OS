@@ -20,8 +20,10 @@ underlying data is sufficient.
 Implemented now:
 
 - Plaid Link and encrypted Item tokens
+- In-place Link update mode and local token-key diagnostics
+- Dedicated, opt-in investment-only Link and paginated investment activity ingestion
 - Account, transaction, recurring, and holdings sync
-- Cursor-based incremental updates
+- Atomic cursor-based incremental updates and same-Item sync coalescing
 - Conservative income classification
 - Plaid transfer-category exclusions
 - Current financial totals
@@ -48,10 +50,12 @@ Implemented baseline:
 - 30-day cash projection;
 - checking-floor warning;
 - anomaly severity labels; and
-- financial timeline.
+- financial timeline with pagination for bank transactions, payroll, investment activity, snapshot imports, and sync outcomes.
 
 Next:
 
+- verify Fidelity/NetBenefits Production access and actual account/field coverage;
+- create an independently reconciled contribution ledger across provider investment activity, bank transfers, and payroll (including employer match, HSA and ESPP);
 - six-month category and merchant baselines;
 - median and normal-range calculations;
 - duplicate-charge detection;
@@ -96,6 +100,7 @@ Implemented first slice:
 - conservative, expected, and aggressive paths;
 - principal-versus-market-growth visualization; and
 - comparison with the current contribution baseline.
+- monthly calendar plans persisted in each private SQLite vault.
 
 Next, only after Phase 1 exit criteria:
 
@@ -114,6 +119,7 @@ Implemented baseline:
 - sync shortly after startup;
 - morning and evening scheduled sync;
 - immediate post-Link sync;
+- Link update mode for existing institution authorization;
 - manual refresh;
 - sync outcomes and failure counts; and
 - severity-based insight surfaces.
@@ -121,7 +127,6 @@ Implemented baseline:
 Next:
 
 - Plaid webhooks;
-- Link update mode for expired institution login;
 - event grouping;
 - local daily brief;
 - weekly review;

@@ -87,11 +87,12 @@ export function AccountsView() {
         <div>
           <h2 className="text-lg font-semibold">Add or update an institution</h2>
           <p className="mt-1 max-w-2xl text-xs leading-5 text-[#71808e]">
-            Use Plaid for automatic balances and transaction updates. If an institution is unsupported, create a manual account from its CSV statement.
+            Use Plaid for bank accounts or a separate investment-only connection. If an institution is unsupported, create a manual account from its CSV statement or holdings snapshot.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
           <PlaidConnectButton />
+          <PlaidConnectButton mode="investments" />
           <Button
             variant="outline"
             size="sm"

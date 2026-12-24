@@ -256,7 +256,7 @@ export type FinancialEvent = {
   date: string;
   title: string;
   detail: string;
-  type: "income" | "purchase" | "transfer" | "subscription" | "sync" | "balance";
+  type: "income" | "purchase" | "transfer" | "subscription" | "sync" | "balance" | "payroll" | "investment";
   severity: "info" | "attention" | "positive";
   amount?: number;
 };
@@ -275,7 +275,14 @@ export type InstitutionDataCoverage = {
   id: string;
   institution: string;
   source: "plaid" | "manual";
+  tokenState: "manual" | "stored" | "reauthorize" | "key_mismatch";
   transactionState: string;
+  investmentAccountCount: number;
+  investmentTransactionCount: number;
+  investmentState: string;
+  investmentLastSyncAt: string | null;
+  investmentErrorCode: string | null;
+  investmentError: string | null;
   accountCount: number;
   transactionCount: number;
   requestedHistoryDays: number | null;
@@ -303,6 +310,9 @@ export type DataCoverage = {
   oldestPayrollDate: string | null;
   newestPayrollDate: string | null;
   payrollMonths: number;
+  investmentTransactionCount: number;
+  oldestInvestmentTransactionDate: string | null;
+  newestInvestmentTransactionDate: string | null;
   institutions: InstitutionDataCoverage[];
 };
 
@@ -339,6 +349,8 @@ export type SetupStatus = {
   databaseReady: boolean;
   plaidConfigured: boolean;
   plaidEnvironment: string;
+  investmentLinkEnabled: boolean;
+  investmentHistoryEnabled: boolean;
   connectionMode: "sandbox" | "real";
   oauthConfigured: boolean;
   realDataAcknowledged: boolean;
@@ -354,6 +366,31 @@ export type SetupStatus = {
   liveDataReady: boolean;
   dataMode: "demo" | "local-empty" | "local-live";
 };
+
+export type InvestmentActivity = {
+  enabled: boolean;
+  total: number;
+  oldestDate: string | null;
+  newestDate: string | null;
+  entries: Array<{
+    id: string;
+    date: string;
+    name: string;
+    symbol: string | null;
+    institution: string;
+    account: string;
+    type: string | null;
+    subtype: string | null;
+    amount: number;
+    quantity: number | null;
+    price: number | null;
+    fees: number | null;
+    currency: string | null;
+    cancelTransactionId: string | null;
+  }>;
+};
+
+export type TimelinePage = { total: number; events: FinancialEvent[] };
 
 export type TransactionInstitutionDiagnostic = {
   id: string;

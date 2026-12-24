@@ -4,6 +4,7 @@ import {
   ArrowDownRight,
   ArrowLeftRight,
   ArrowUpRight,
+  BriefcaseBusiness,
   CalendarClock,
   CircleAlert,
   RefreshCw,
@@ -12,7 +13,8 @@ import {
 } from "lucide-react";
 import { FinanceShell } from "@/components/finance-shell";
 import { Card } from "@/components/ui/card";
-import { useFinanceData } from "@/lib/use-finance-data";
+import { Button } from "@/components/ui/button";
+import { financeApiEnabled, useFinanceData, useTimelineData } from "@/lib/use-finance-data";
 import { cn, formatSignedCurrency } from "@/lib/utils";
 import type { FinancialEvent } from "@/lib/types";
 
@@ -23,11 +25,16 @@ const eventIcons = {
   subscription: Repeat2,
   sync: RefreshCw,
   balance: WalletCards,
+  payroll: WalletCards,
+  investment: BriefcaseBusiness,
 } satisfies Record<FinancialEvent["type"], typeof CalendarClock>;
 
 export function TimelineView() {
   const { data } = useFinanceData();
-  const events = data.timeline ?? [];
+  const timeline = useTimelineData();
+  const events = timeline.data?.pages.flatMap(page => page.events) ?? (financeApiEnabled ? [] : data.timeline ?? []);
+  const uniqueEvents = Array.from(new Map(events.map(event => [event.id, event])).values());
+  const total = timeline.data?.pages[0]?.total ?? uniqueEvents.length;
 
   return (
     <FinanceShell
@@ -37,15 +44,15 @@ export function TimelineView() {
       <div className="grid gap-4 sm:grid-cols-3">
         <Card className="p-5">
           <p className="text-xs font-medium text-[#71808e]">Meaningful events</p>
-          <p className="mt-2 text-3xl font-bold">{events.length}</p>
-          <p className="mt-2 text-xs text-[#7b8792]">Across income, purchases, balances, and syncs</p>
+          <p className="mt-2 text-3xl font-bold">{total.toLocaleString()}</p>
+          <p className="mt-2 text-xs text-[#7b8792]">Across all observed transactions, payroll, investment activity, and syncs</p>
         </Card>
         <Card className="p-5">
           <p className="text-xs font-medium text-[#71808e]">Needs review</p>
           <p className="mt-2 text-3xl font-bold">
-            {events.filter((event) => event.severity === "attention").length}
+            {uniqueEvents.filter((event) => event.severity === "attention").length}
           </p>
-          <p className="mt-2 text-xs text-[#7b8792]">Unusual does not automatically mean fraudulent</p>
+          <p className="mt-2 text-xs text-[#7b8792]">Among loaded events; unusual does not mean fraudulent</p>
         </Card>
         <Card className="p-5">
           <p className="text-xs font-medium text-[#71808e]">Last refresh</p>
@@ -57,12 +64,16 @@ export function TimelineView() {
       <Card className="mt-4 p-5 sm:p-6">
         <div className="flex items-center gap-2">
           <CalendarClock className="size-5 text-[#168467]" />
-          <h2 className="text-lg font-semibold">Recent activity that matters</h2>
+          <h2 className="text-lg font-semibold">Financial activity history</h2>
         </div>
+        <p className="mt-1 text-xs text-[#74808d]">Showing {uniqueEvents.length.toLocaleString()} of {total.toLocaleString()} events. Newest first; older events can be loaded below.</p>
+        {timeline.isError ? <p className="mt-4 text-sm text-[#c84c58]">Timeline could not be loaded. Try refreshing.</p> : null}
+        {timeline.isLoading ? <p className="mt-4 text-sm text-[#74808d]">Loading history…</p> : null}
+        {!timeline.isLoading && !timeline.isError && uniqueEvents.length === 0 ? <p className="mt-4 text-sm text-[#74808d]">No observed events yet. Connect an account or import data.</p> : null}
         <div className="relative mt-6">
           <div className="absolute bottom-4 left-5 top-4 w-px bg-[#dce2df]" />
           <div className="space-y-3">
-            {events.map((event) => {
+            {uniqueEvents.map((event) => {
               const Icon = eventIcons[event.type];
               return (
                 <div key={event.id} className="relative flex gap-4">
@@ -108,6 +119,9 @@ export function TimelineView() {
             })}
           </div>
         </div>
+        {timeline.hasNextPage && <Button variant="outline" className="mt-6 w-full" onClick={() => void timeline.fetchNextPage()} disabled={timeline.isFetchingNextPage}>
+          {timeline.isFetchingNextPage ? "Loading earlier events…" : "Load more earlier events"}
+        </Button>}
       </Card>
     </FinanceShell>
   );

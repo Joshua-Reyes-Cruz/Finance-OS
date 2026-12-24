@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import test from "node:test";
@@ -382,6 +382,9 @@ test("real mode uses the Production secret, OAuth return, and isolated mode stam
     assert.equal(requests[0].body.secret, "production-secret");
     assert.equal(requests[0].body.redirect_uri, "https://example.test/oauth");
     assert.equal(requests[0].body.transactions.days_requested, 730);
+    assert.equal(requests[0].body.optional_products, undefined);
+    assert.equal(status.investmentLinkEnabled, false);
+    await assert.rejects(() => service.createLinkToken({ mode: "investments" }), /Production access/);
   } finally {
     service.close();
   }
@@ -397,6 +400,142 @@ test("real mode uses the Production secret, OAuth return, and isolated mode stam
     /belongs to Finance OS real mode/,
   );
   rmSync(directory, { recursive: true, force: true });
+});
+
+test("investment-only linking and paginated history stay separate from bank totals; update mode preserves the Item", async () => {
+  const directory = mkdtempSync(resolve(tmpdir(), "finance-os-investment-activity-"));
+  const dbPath = resolve(directory, "finance.db");
+  const keyPath = resolve(directory, "token.key");
+  const requests = [];
+  let failHistory = false;
+  const service = new LocalFinanceService({
+    env: { ...testEnvironment(), FINANCE_OS_PLAID_INVESTMENT_HISTORY_ENABLED: "true" },
+    databasePath: dbPath, keyPath, now: () => fixedNow,
+    fetchImpl: async (url, options) => {
+      const path = new URL(url).pathname;
+      const body = JSON.parse(options.body);
+      requests.push({ path, body });
+      if (path === "/link/token/create") return Response.json({ link_token: "link-investment-fixture" });
+      if (path === "/item/public_token/exchange") return Response.json({ access_token: "access-investment-fixture", item_id: "item-investment" });
+      if (path === "/item/get") return Response.json({ item: { institution_id: "ins-investment" } });
+      if (path === "/institutions/get_by_id") return Response.json({ institution: { name: "Example Retirement" } });
+      if (path === "/accounts/get") return Response.json({ accounts: [{ account_id: "retirement-a", name: "401(k)", type: "investment", subtype: "401k", balances: { current: 2000, iso_currency_code: "USD" } }] });
+      if (path === "/investments/holdings/get") return Response.json({ holdings: [{ account_id: "retirement-a", security_id: "security-a", institution_value: 2000, cost_basis: 1500 }], securities: [{ security_id: "security-a", ticker_symbol: "EXAMPLE", name: "Example Fund" }] });
+      if (path === "/investments/transactions/get") {
+        assert.equal(body.start_date, "2024-07-29");
+        assert.equal(body.end_date, "2026-07-29");
+        if (failHistory && body.options.offset > 0) return Response.json({ error_code: "PRODUCT_NOT_READY", error_message: "History preparing" }, { status: 400 });
+        const firstPage = body.options.offset === 0;
+        return Response.json({ total_investment_transactions: 2, securities: [{ security_id: "security-a", ticker_symbol: "EXAMPLE" }], investment_transactions: [{ investment_transaction_id: firstPage ? "invest-buy" : "invest-dividend", account_id: "retirement-a", security_id: "security-a", date: firstPage ? "2026-07-15" : "2026-07-01", amount: firstPage ? 500 : -20, name: firstPage ? "Fund purchase" : "Dividend", type: firstPage ? "buy" : "cash", subtype: firstPage ? "buy" : "dividend", iso_currency_code: "USD" }] });
+      }
+      assert.fail(`Unexpected endpoint ${path}`);
+    },
+  });
+  try {
+    const link = await service.createLinkToken({ mode: "investments" });
+    assert.equal(link.mode, "investments");
+    assert.deepEqual(requests[0].body.products, ["investments"]);
+    assert.equal(requests[0].body.transactions, undefined);
+    const result = await service.exchangePublicToken("public-investment-fixture");
+    assert.equal(result.transactionState, "investment_only");
+    assert.equal(result.warning, null);
+    const institution = service.getSetupStatus().dataCoverage.institutions[0];
+    assert.equal(institution.tokenState, "stored");
+    assert.equal(institution.investmentTransactionCount, 2);
+    assert.equal(institution.investmentState, "ready");
+    assert.equal(service.getInvestmentActivity(0, 1).entries[0].amount, -500);
+    assert.equal(service.getInvestmentActivity(1, 1).entries[0].amount, 20);
+    assert.equal(service.getSnapshot().moneyFlow.externalIncome, 0);
+    assert.equal(service.getSnapshot().moneyFlow.actualSpending, 0);
+    assert.equal(service.getSnapshot().moneyFlow.investmentContributions, 0);
+    const encrypted = service.db.prepare("SELECT encrypted_access_token FROM institutions").get().encrypted_access_token;
+    await service.createLinkToken({ mode: "update", institutionId: institution.id });
+    const update = requests.filter(r => r.path === "/link/token/create").at(-1);
+    assert.equal(update.body.access_token, "access-investment-fixture");
+    assert.equal(update.body.products, undefined);
+    assert.equal(update.body.transactions, undefined);
+    await service.completeLinkUpdate(institution.id);
+    assert.equal(requests.filter(r => r.path === "/item/public_token/exchange").length, 1);
+    assert.equal(service.db.prepare("SELECT encrypted_access_token FROM institutions").get().encrypted_access_token, encrypted);
+    assert.equal(service.getInvestmentActivity().total, 2);
+    failHistory = true;
+    const failed = await service.syncInstitution(institution.id);
+    assert.equal(failed.warning.code, "PRODUCT_NOT_READY");
+    assert.equal(service.getInvestmentActivity().total, 2);
+    assert.equal(requests.some(r => r.path.startsWith("/transactions/")), false);
+  } finally {
+    service.close();
+  }
+  try {
+    renameSync(keyPath, resolve(directory, "original.key"));
+    assert.throws(() => new LocalFinanceService({ env: testEnvironment(), databasePath: dbPath, keyPath, now: () => fixedNow }), /token key is missing/);
+    renameSync(resolve(directory, "original.key"), keyPath);
+    const reopened = new LocalFinanceService({ env: testEnvironment(), databasePath: dbPath, keyPath, now: () => fixedNow });
+    try { assert.equal(reopened.getSetupStatus().dataCoverage.institutions[0].tokenState, "stored"); }
+    finally { reopened.close(); }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("monthly plans persist in the private vault and the timeline can page beyond ten observations", () => {
+  const directory = mkdtempSync(resolve(tmpdir(), "finance-os-plans-timeline-"));
+  const options = { env: testEnvironment(), databasePath: resolve(directory, "finance.db"), keyPath: resolve(directory, "token.key"), now: () => fixedNow };
+  let service = new LocalFinanceService(options);
+  const plan = [{ id: "rent", label: "Rent", category: "Housing", amount: 1234.567, dueDay: 28, kind: "fixed" }];
+  try {
+    assert.equal(service.getMonthlyPlan("2027-02").items, null);
+    assert.equal(service.saveMonthlyPlan("2027-02", plan).items[0].amount, 1234.57);
+    assert.throws(() => service.saveMonthlyPlan("2027-02", [{ ...plan[0], dueDay: 29 }]), /day within the month/);
+    assert.throws(() => service.saveMonthlyPlan("2027-02", [...plan, ...plan]), /unique ID/);
+    service.importManualTransactions({ institutionName: "Example Bank", accountName: "Checking", accountType: "checking", fileName: "example.csv", transactions: Array.from({ length: 25 }, (_, i) => ({ date: `2026-07-${String(i + 1).padStart(2, "0")}`, description: `Example purchase ${i}`, amount: -10, category: "Shopping", sourceId: `txn-${i}` })) });
+    service.importPayrollStatements({ fileName: "example-pay.csv", statements: [payrollStatement()] });
+    const transactions = service.reconcileTransfers(service.getTransactionRows());
+    const first = service.buildTimeline(transactions, 0, 10);
+    const second = service.buildTimeline(transactions, 10, 20);
+    assert.equal(first.total, 26);
+    assert.equal(first.events.length, 10);
+    assert.equal(second.events.length, 16);
+    assert.equal(new Set([...first.events, ...second.events].map(row => row.id)).size, 26);
+    assert.equal([...first.events, ...second.events].filter(row => row.type === "payroll").length, 1);
+    service.close();
+    service = new LocalFinanceService(options);
+    assert.equal(service.getMonthlyPlan("2027-02").items[0].amount, 1234.57);
+  } finally {
+    service.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("transaction sync keeps changes and cursor atomic when a later page fails or is invalidated", async () => {
+  const directory = mkdtempSync(resolve(tmpdir(), "finance-os-atomic-sync-"));
+  const cursors = [];
+  let fail = true;
+  let invalidated = false;
+  const service = new LocalFinanceService({
+    env: testEnvironment(), databasePath: resolve(directory, "finance.db"), keyPath: resolve(directory, "token.key"), now: () => fixedNow,
+    fetchImpl: async (url, options) => {
+      assert.equal(new URL(url).pathname, "/transactions/sync");
+      const { cursor } = JSON.parse(options.body);
+      cursors.push(cursor);
+      const row = (id) => ({ transaction_id: id, account_id: "bank-a", name: "Example purchase", amount: 20, date: "2026-07-10" });
+      if (cursor === "original") return Response.json({ added: [row(invalidated ? "final-first" : "discard-first")], modified: [], removed: [], has_more: true, next_cursor: "next" });
+      if (fail) return Response.json({ error_code: "INSTITUTION_DOWN", error_message: "Temporary failure" }, { status: 400 });
+      if (!invalidated) { invalidated = true; return Response.json({ error_code: "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION", error_message: "Restart" }, { status: 400 }); }
+      return Response.json({ added: [row("final-second")], modified: [], removed: [], has_more: false, next_cursor: "complete" });
+    },
+  });
+  try {
+    service.db.prepare("INSERT INTO institutions (id, plaid_item_id, name, encrypted_access_token, transactions_cursor, created_at) VALUES (?, ?, ?, ?, ?, ?)").run("bank-i", "item", "Example Bank", service.encryptToken("access-fixture"), "original", fixedNow.toISOString());
+    service.db.prepare("INSERT INTO accounts (id, institution_id, name, type, subtype, currency) VALUES (?, ?, ?, ?, ?, ?)").run("bank-a", "bank-i", "Checking", "depository", "checking", "USD");
+    const item = service.db.prepare("SELECT * FROM institutions WHERE id = ?").get("bank-i");
+    await assert.rejects(() => service.syncTransactions(item, "access-fixture"), /Temporary failure/);
+    assert.equal(service.db.prepare("SELECT COUNT(*) AS count FROM transactions").get().count, 0);
+    assert.equal(service.db.prepare("SELECT transactions_cursor FROM institutions").get().transactions_cursor, "original");
+    fail = false;
+    await service.syncTransactions(item, "access-fixture");
+    assert.deepEqual(cursors, ["original", "next", "original", "next", "original", "next"]);
+    assert.deepEqual(service.db.prepare("SELECT id FROM transactions ORDER BY id").all().map(row => row.id), ["final-first", "final-second"]);
+    assert.equal(service.db.prepare("SELECT transactions_cursor FROM institutions").get().transactions_cursor, "complete");
+  } finally { service.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
 test("real mode remains locked without the exact safety acknowledgement", () => {

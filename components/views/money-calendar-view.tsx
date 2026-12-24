@@ -20,7 +20,7 @@ import { FinanceShell } from "@/components/finance-shell";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { useCalendarMonthData, useFinanceData } from "@/lib/use-finance-data";
+import { financeApiEnabled, saveMonthlyPlan, useCalendarMonthData, useFinanceData, useMonthlyPlan } from "@/lib/use-finance-data";
 import type { MonthlyPlanItem, MoneyFlow, Transaction } from "@/lib/types";
 import { cn, formatCurrency, formatSignedCurrency } from "@/lib/utils";
 
@@ -38,7 +38,7 @@ export function MoneyCalendarView() {
   const [selectedMonthOverride, setSelectedMonthOverride] = useState<string | null>(null);
   const selectedMonth = selectedMonthOverride ?? latestActualMonth;
   const [selectedDateOverride, setSelectedDateOverride] = useState<string | null>(null);
-  const [storedPlans, setStoredPlans] = useState<Record<string, MonthlyPlanItem[]>>(() => {
+  const [legacyPlans, setLegacyPlans] = useState<Record<string, MonthlyPlanItem[]>>(() => {
     if (typeof window === "undefined") return {};
     try {
       const parsed = JSON.parse(localStorage.getItem(planStorageKey) || "{}");
@@ -47,9 +47,13 @@ export function MoneyCalendarView() {
       return {};
     }
   });
+  const [draftPlans, setDraftPlans] = useState<Record<string, MonthlyPlanItem[]>>({});
   const [saved, setSaved] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const historicalFlow = history.find((period) => period.month === selectedMonth);
   const isFuture = selectedMonth > latestActualMonth;
+  const monthlyPlanQuery = useMonthlyPlan(selectedMonth, isFuture);
   const calendarQuery = useCalendarMonthData(selectedMonth, !isFuture);
   const calendarData = calendarQuery.data;
   const selectedFlow = calendarData ?? historicalFlow;
@@ -70,7 +74,7 @@ export function MoneyCalendarView() {
     () => buildSuggestedPlan(history, data.subscriptions, data.profile.monthlyInvestmentContribution),
     [data.profile.monthlyInvestmentContribution, data.subscriptions, history],
   );
-  const planItems = storedPlans[selectedMonth] ?? suggestedPlan;
+  const planItems = draftPlans[selectedMonth] ?? monthlyPlanQuery.data?.items ?? legacyPlans[selectedMonth] ?? suggestedPlan;
   const expectedIncome = average(history.slice(0, 3).map((period) => period.externalIncome));
   const plannedSpending = sum(
     planItems.filter((item) => item.kind !== "investing").map((item) => item.amount),
@@ -97,6 +101,7 @@ export function MoneyCalendarView() {
     setSelectedMonthOverride(next);
     setSelectedDateOverride(null);
     setSaved(false);
+    setSaveError(null);
   }
 
   function updatePlan(id: string, field: "amount" | "dueDay", value: number) {
@@ -110,15 +115,35 @@ export function MoneyCalendarView() {
           }
         : item,
     );
-    setStoredPlans((plans) => ({ ...plans, [selectedMonth]: next }));
+    setDraftPlans((plans) => ({ ...plans, [selectedMonth]: next }));
     setSaved(false);
+    setSaveError(null);
   }
 
-  function savePlan() {
-    const next = { ...storedPlans, [selectedMonth]: planItems };
-    setStoredPlans(next);
-    localStorage.setItem(planStorageKey, JSON.stringify(next));
-    setSaved(true);
+  async function savePlan() {
+    setSaving(true);
+    setSaveError(null);
+    try {
+      if (financeApiEnabled) {
+        const result = await saveMonthlyPlan(selectedMonth, planItems);
+        setDraftPlans(plans => ({ ...plans, [selectedMonth]: result.items ?? planItems }));
+        // Migrate this month only after the database confirms the write.
+        const next = { ...legacyPlans };
+        delete next[selectedMonth];
+        try { localStorage.setItem(planStorageKey, JSON.stringify(next)); } catch { /* The confirmed vault write remains authoritative. */ }
+        setLegacyPlans(next);
+        await monthlyPlanQuery.refetch();
+      } else {
+        const next = { ...legacyPlans, [selectedMonth]: planItems };
+        localStorage.setItem(planStorageKey, JSON.stringify(next));
+        setLegacyPlans(next);
+      }
+      setSaved(true);
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : "Plan could not be saved.");
+    } finally {
+      setSaving(false);
+    }
   }
 
   return (
@@ -149,6 +174,8 @@ export function MoneyCalendarView() {
               onChange={(event) => {
                 setSelectedMonthOverride(event.target.value);
                 setSelectedDateOverride(null);
+                setSaved(false);
+                setSaveError(null);
               }}
               aria-label="Select calendar month"
             >
@@ -270,6 +297,9 @@ export function MoneyCalendarView() {
                 selectedDate={selectedDate}
                 selectedDayItems={selectedDayPlan}
                 saved={saved}
+                saving={saving}
+                saveError={saveError ?? (monthlyPlanQuery.isError ? "Saved plan could not be loaded. Try refreshing before saving a replacement." : null)}
+                canSave={!financeApiEnabled || !monthlyPlanQuery.isLoading && !monthlyPlanQuery.isError}
                 onChange={updatePlan}
                 onSave={savePlan}
               />
@@ -366,14 +396,17 @@ function DailyLedger({ date, rows }: { date: string; rows: Transaction[] }) {
   );
 }
 
-function PlanEditor({ month, items, selectedDate, selectedDayItems, saved, onChange, onSave }: {
+function PlanEditor({ month, items, selectedDate, selectedDayItems, saved, saving, saveError, canSave, onChange, onSave }: {
   month: string;
   items: MonthlyPlanItem[];
   selectedDate: string;
   selectedDayItems: MonthlyPlanItem[];
   saved: boolean;
+  saving: boolean;
+  saveError: string | null;
+  canSave: boolean;
   onChange: (id: string, field: "amount" | "dueDay", value: number) => void;
-  onSave: () => void;
+  onSave: () => Promise<void>;
 }) {
   return (
     <div>
@@ -384,7 +417,7 @@ function PlanEditor({ month, items, selectedDate, selectedDayItems, saved, onCha
         </div>
         <Landmark className="size-5 text-[#168467]" />
       </div>
-      <p className="mt-2 text-xs leading-5 text-[#74808d]">History-based starting amounts. Change the amount or expected day, then save locally on this computer.</p>
+      <p className="mt-2 text-xs leading-5 text-[#74808d]">History-based starting amounts. Change the amount or expected day, then save {financeApiEnabled ? "to your private local SQLite vault" : "in this browser's demo storage"}.</p>
       <div className="mt-4 max-h-[535px] space-y-2 overflow-y-auto pr-1">
         {items.map((item) => (
           <div key={item.id} className="rounded-xl border bg-white p-3">
@@ -406,10 +439,11 @@ function PlanEditor({ month, items, selectedDate, selectedDayItems, saved, onCha
           </div>
         ))}
       </div>
-      <Button className="mt-4 w-full" onClick={onSave}>
+      <Button className="mt-4 w-full" onClick={() => void onSave()} disabled={saving || !canSave}>
         {saved ? <Check className="size-4" /> : <Save className="size-4" />}
-        {saved ? "Plan saved locally" : "Save monthly plan"}
+        {saving ? "Saving monthly plan…" : saved ? "Plan saved" : "Save monthly plan"}
       </Button>
+      {saveError && <p className="mt-2 text-xs text-[#c84c58]">{saveError}</p>}
       {selectedDayItems.length ? (
         <div className="mt-4 border-t pt-4">
           <p className="text-xs font-semibold">Planned for {fullDateLabel(selectedDate)}</p>
@@ -451,16 +485,16 @@ function buildSuggestedPlan(history: MoneyFlow[], subscriptions: { amount: numbe
   const monthlySubscriptions = sum(subscriptions.map((subscription) => subscription.cadence === "Annual" ? subscription.amount / 12 : subscription.amount));
   const fallbackSpending = average(periods.map((period) => period.actualSpending));
   return [
-    planItem("housing", "Rent / housing", "Housing", categoryAverage(["housing", "rent"]) || 2180, 1, "fixed"),
-    planItem("utilities", "Utilities", "Utilities", categoryAverage(["utilities", "bills"]) || 200, 5, "fixed"),
-    planItem("subscriptions", "Subscriptions", "Subscriptions", monthlySubscriptions || 110, 12, "fixed"),
-    planItem("groceries", "Groceries", "Groceries", categoryAverage(["groceries"]) || 450, 7, "flexible"),
-    planItem("dining", "Dining", "Dining", categoryAverage(["dining", "food"]) || 500, 10, "flexible"),
-    planItem("transportation", "Transportation", "Transportation", categoryAverage(["transportation", "gas"]) || 250, 15, "flexible"),
-    planItem("travel", "Travel", "Travel", categoryAverage(["travel"]) || 300, 18, "flexible"),
-    planItem("shopping", "Shopping", "Shopping", categoryAverage(["shopping"]) || 300, 20, "flexible"),
-    planItem("misc", "Miscellaneous buffer", "Other", Math.max(Math.round(fallbackSpending * 0.05), 150), 24, "flexible"),
-    planItem("investing", "Investment allocation", "Investing", investment || 1750, 15, "investing"),
+    planItem("housing", "Rent / housing", "Housing", categoryAverage(["housing", "rent"]), 1, "fixed"),
+    planItem("utilities", "Utilities", "Utilities", categoryAverage(["utilities", "bills"]), 5, "fixed"),
+    planItem("subscriptions", "Subscriptions", "Subscriptions", monthlySubscriptions, 12, "fixed"),
+    planItem("groceries", "Groceries", "Groceries", categoryAverage(["groceries"]), 7, "flexible"),
+    planItem("dining", "Dining", "Dining", categoryAverage(["dining"]), 10, "flexible"),
+    planItem("transportation", "Transportation", "Transportation", categoryAverage(["transportation", "gas"]), 15, "flexible"),
+    planItem("travel", "Travel", "Travel", categoryAverage(["travel"]), 18, "flexible"),
+    planItem("shopping", "Shopping", "Shopping", categoryAverage(["shopping"]), 20, "flexible"),
+    planItem("misc", "Miscellaneous buffer", "Other", Math.round(fallbackSpending * 0.05), 24, "flexible"),
+    planItem("investing", "Investment allocation", "Investing", investment, 15, "investing"),
   ];
 }
 

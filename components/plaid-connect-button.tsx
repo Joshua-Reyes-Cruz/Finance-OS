@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertCircle, LoaderCircle, Plus, X } from "lucide-react";
+import { AlertCircle, BriefcaseBusiness, LoaderCircle, Plus, RefreshCw, X } from "lucide-react";
 import { usePlaidLink } from "react-plaid-link";
 import { Button } from "@/components/ui/button";
 import {
@@ -10,23 +10,29 @@ import {
   useSetupStatus,
 } from "@/lib/use-finance-data";
 import {
-  exchangePlaidPublicToken,
-  PLAID_LINK_TOKEN_STORAGE_KEY,
+  clearPlaidLinkSession,
+  completePlaidLink,
+  savePlaidLinkSession,
+  type PlaidLinkMode,
+  type PlaidLinkSession,
 } from "@/lib/plaid-client";
 
-export function PlaidConnectButton() {
+export function PlaidConnectButton({ mode = "bank", institutionId, disabled = false }: { mode?: PlaidLinkMode; institutionId?: string; disabled?: boolean } = {}) {
   const { data: setup } = useSetupStatus();
   const [token, setToken] = useState<string | null>(null);
   const [showDemoHelp, setShowDemoHelp] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const openRequested = useRef(false);
+  const sessionRef = useRef<PlaidLinkSession | null>(null);
 
   const onSuccess = useCallback(
     async (publicToken: string | null) => {
       setLoading(true);
       try {
-        await exchangePlaidPublicToken(publicToken);
+        const session = sessionRef.current;
+        if (!session) throw new Error("The temporary connection session was lost. Try again from Local setup.");
+        await completePlaidLink(session, publicToken);
         window.location.reload();
       } catch (syncError) {
         setLoading(false);
@@ -45,6 +51,8 @@ export function PlaidConnectButton() {
     onSuccess,
     onExit: () => {
       openRequested.current = false;
+      sessionRef.current = null;
+      clearPlaidLinkSession();
       setLoading(false);
       setToken(null);
     },
@@ -68,24 +76,25 @@ export function PlaidConnectButton() {
     try {
       const response = await fetch(`${financeApiBase}/api/plaid/link-token`, {
         method: "POST",
-        headers: { Accept: "application/json" },
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify({ mode, institutionId }),
       });
       if (!response.ok) {
-        throw new Error(
-          "Plaid is not ready yet. Check the local setup page and credentials.",
-        );
+        const problem = await response.json().catch(() => ({})) as { title?: string };
+        throw new Error(problem.title || "Plaid is not ready yet. Check the local setup page and credentials.");
       }
       const body = (await response.json()) as {
         linkToken?: string;
+        expiration?: string | null;
         connectionMode?: "sandbox" | "real";
       };
       if (!body.linkToken) {
         throw new Error("Plaid did not return a connection token.");
       }
-      window.localStorage.setItem(
-        PLAID_LINK_TOKEN_STORAGE_KEY,
-        body.linkToken,
-      );
+      const expiry = body.expiration ? Date.parse(body.expiration) : NaN;
+      const session = { linkToken: body.linkToken, mode, institutionId, expiresAt: Number.isFinite(expiry) ? expiry : Date.now() + (mode === "update" ? 30 : 240) * 60_000 };
+      sessionRef.current = session;
+      savePlaidLinkSession(session);
       setToken(body.linkToken);
       openRequested.current = true;
     } catch (connectionError) {
@@ -102,16 +111,21 @@ export function PlaidConnectButton() {
     <>
       <Button
         size="sm"
+        variant={mode === "bank" ? "default" : "outline"}
         onClick={beginConnection}
-        disabled={loading}
+        disabled={loading || disabled}
       >
         {loading ? (
           <LoaderCircle className="size-4 animate-spin" />
         ) : (
-          <Plus className="size-4" />
+          mode === "update" ? <RefreshCw className="size-4" /> : mode === "investments" ? <BriefcaseBusiness className="size-4" /> : <Plus className="size-4" />
         )}
         {loading
           ? "Preparing Plaid…"
+          : mode === "update"
+            ? "Repair connection"
+            : mode === "investments"
+              ? "Connect investment account"
           : setup?.connectionMode === "real"
             ? "Connect real account"
             : "Connect account"}
