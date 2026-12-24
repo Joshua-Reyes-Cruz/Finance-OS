@@ -5,8 +5,10 @@ import { CheckCircle2, CircleAlert, LoaderCircle, ShieldCheck } from "lucide-rea
 import { usePlaidLink } from "react-plaid-link";
 import { Card } from "@/components/ui/card";
 import {
-  exchangePlaidPublicToken,
-  PLAID_LINK_TOKEN_STORAGE_KEY,
+  clearPlaidLinkSession,
+  completePlaidLink,
+  readPlaidLinkSession,
+  type PlaidLinkSession,
 } from "@/lib/plaid-client";
 
 type OAuthState = "preparing" | "syncing" | "complete" | "error";
@@ -16,6 +18,7 @@ export function PlaidOAuthReturn() {
   const [state, setState] = useState<OAuthState>("preparing");
   const [message, setMessage] = useState("Resuming the secure Plaid connection…");
   const openRequested = useRef(true);
+  const sessionRef = useRef<PlaidLinkSession | null>(null);
 
   const receivedRedirectUri = useMemo(() => {
     if (typeof window === "undefined") return undefined;
@@ -27,7 +30,8 @@ export function PlaidOAuthReturn() {
     setState("syncing");
     setMessage("Account authorized. Running the first local synchronization…");
     try {
-      await exchangePlaidPublicToken(publicToken);
+      if (!sessionRef.current) throw new Error("The temporary Plaid session was not found. Start again from Local setup.");
+      await completePlaidLink(sessionRef.current, publicToken);
       setState("complete");
       setMessage("Connection complete. Returning to your local setup page…");
       window.setTimeout(() => {
@@ -48,6 +52,7 @@ export function PlaidOAuthReturn() {
     receivedRedirectUri,
     onSuccess,
     onExit: (error) => {
+      clearPlaidLinkSession();
       if (error) {
         setState("error");
         setMessage(
@@ -70,13 +75,11 @@ export function PlaidOAuthReturn() {
       return;
     }
 
-    const storedToken = window.localStorage.getItem(
-      PLAID_LINK_TOKEN_STORAGE_KEY,
-    );
+    const session = readPlaidLinkSession();
     let active = true;
     queueMicrotask(() => {
       if (!active) return;
-      if (!storedToken) {
+      if (!session) {
         setState("error");
         setMessage(
           "The temporary Plaid session was not found. Return to Local setup and start the connection again.",
@@ -84,7 +87,8 @@ export function PlaidOAuthReturn() {
         openRequested.current = false;
         return;
       }
-      setToken(storedToken);
+      sessionRef.current = session;
+      setToken(session.linkToken);
     });
     return () => {
       active = false;

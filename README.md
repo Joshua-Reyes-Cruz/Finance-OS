@@ -140,12 +140,12 @@ ZIP installations need a one-time transition to the GitHub-backed folder. See
 
 After each Plaid connection, Finance OS:
 
-1. exchanges the short-lived public token;
-2. encrypts the returned Plaid access token with AES-256-GCM;
+1. exchanges the short-lived public token for a new Item only;
+2. immediately encrypts and saves the returned Plaid access token with AES-256-GCM, even if subsequent metadata or sync calls fail;
 3. synchronizes accounts and balances;
-4. applies incremental transaction updates using Plaid's cursor;
+4. applies complete incremental transaction pages and the cursor atomically;
 5. imports supported recurring-charge streams;
-6. imports supported investment holdings;
+6. imports supported investment holdings and, only when enabled, investment transaction history into a separate ledger;
 7. records an observed balance snapshot; and
 8. recalculates the dashboard, forecasts, insights, and projections.
 
@@ -163,6 +163,22 @@ whether history is ready, still preparing, stale, blocked by reauthentication,
 unsupported, or investment-only. **Refresh history** requests a Plaid refresh;
 one failing institution no longer prevents the remaining institutions from
 synchronizing.
+
+Use **Local setup → Repair connection** for an existing Plaid Item that needs
+reauthorization. This preserves the Item, encrypted token, and local history.
+Use **Connect investment account** for an eligible brokerage or retirement
+institution: the dedicated Link flow does not require bank Transactions.
+Production Investments access and investment-history billing are separate
+opt-ins; see [Local Plaid setup](docs/LOCAL_PLAID_SETUP.md). Fidelity and
+NetBenefits coverage depends on the actual approved Plaid institution and
+account permissions and is not guaranteed by Finance OS.
+
+The **Investments** page shows paginated provider-reported investment activity
+separate from bank transactions, and **Timeline** can load all observed events
+in date order. Monthly calendar plans save in the private SQLite vault. Older
+browser-only plans can be migrated by opening and saving each month. Investment
+activity alone is not evidence of external contributions or employer matches;
+the current payroll reconciliation remains authoritative for those flows.
 
 For institutions Plaid cannot support, select **Accounts → Add manual institution**.
 Finance OS detects common statement columns, lets you verify date/description/

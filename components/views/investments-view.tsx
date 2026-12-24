@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import {
   ArrowRight,
   ArrowUpRight,
@@ -14,11 +15,14 @@ import {
 } from "@/components/charts";
 import { FinanceShell } from "@/components/finance-shell";
 import { Card } from "@/components/ui/card";
-import { useFinanceData } from "@/lib/use-finance-data";
+import { Button } from "@/components/ui/button";
+import { useFinanceData, useInvestmentActivity } from "@/lib/use-finance-data";
 import { formatCurrency } from "@/lib/utils";
 
 export function InvestmentsView() {
   const { data } = useFinanceData();
+  const [activityPage, setActivityPage] = useState(0);
+  const activity = useInvestmentActivity(activityPage * 50, 50);
   const portfolio = data.portfolioSnapshot;
   const total = portfolio?.totalValue ?? data.holdings.reduce((sum, holding) => sum + holding.value, 0);
   const investmentAccounts = data.accounts.filter((account) =>
@@ -67,6 +71,35 @@ export function InvestmentsView() {
         </Card>
       </div>
 
+      <Card className="mt-4 overflow-hidden">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b px-5 py-4">
+          <div>
+            <h2 className="text-lg font-semibold">Investment activity</h2>
+            <p className="mt-1 max-w-3xl text-xs leading-5 text-[#74808d]">Provider-reported purchases, sales, dividends, transfers, and other investment activity. These records are separate from bank transactions and payroll; a trade is not automatically a new contribution.</p>
+          </div>
+          <span className="rounded-full bg-[#edf4ee] px-3 py-1.5 text-xs font-semibold text-[#168467]">{(activity.data?.total ?? 0).toLocaleString()} records</span>
+        </div>
+        {activity.isLoading ? <p className="p-5 text-sm text-[#74808d]">Loading investment activity…</p> : activity.isError ? <p className="p-5 text-sm text-[#c84c58]">Investment activity could not be loaded.</p> : activity.data?.entries.length ? (
+          <>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[720px] text-left text-sm">
+                <thead className="bg-[#fbfcfa] text-[11px] uppercase tracking-wide text-[#7d8893]"><tr><th className="px-5 py-3">Date / activity</th><th className="px-5 py-3">Account</th><th className="px-5 py-3">Type</th><th className="px-5 py-3 text-right">Amount</th></tr></thead>
+                <tbody className="divide-y">{activity.data.entries.map(row => <tr key={row.id} className="hover:bg-[#fbfcfa]">
+                  <td className="px-5 py-3"><p className="font-semibold">{row.name}</p><p className="text-xs text-[#74808d]">{row.date}{row.symbol ? ` · ${row.symbol}` : ""}{row.cancelTransactionId ? " · Cancellation/reversal" : ""}</p></td>
+                  <td className="px-5 py-3 text-[#607080]">{row.institution}<p className="text-xs">{row.account}</p></td>
+                  <td className="px-5 py-3 capitalize text-[#607080]">{[row.type, row.subtype].filter(Boolean).join(" · ").replaceAll("_", " ") || "Unspecified"}</td>
+                  <td className="px-5 py-3 text-right font-semibold tabular-nums">{row.amount > 0 ? "+" : ""}{row.currency === "USD" ? formatCurrency(row.amount) : `${row.amount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}${row.currency ? ` ${row.currency}` : ""}`}</td>
+                </tr>)}</tbody>
+              </table>
+            </div>
+            <div className="flex items-center justify-between gap-3 border-t px-5 py-3 text-xs text-[#74808d]">
+              <span>{activityPage * 50 + 1}–{Math.min((activityPage + 1) * 50, activity.data.total)} of {activity.data.total} · {activity.data.oldestDate} to {activity.data.newestDate}</span>
+              <div className="flex gap-2"><Button variant="outline" size="sm" disabled={activityPage === 0} onClick={() => setActivityPage(p => p - 1)}>Previous</Button><Button variant="outline" size="sm" disabled={(activityPage + 1) * 50 >= activity.data.total} onClick={() => setActivityPage(p => p + 1)}>Next</Button></div>
+            </div>
+          </>
+        ) : <div className="p-5 text-sm text-[#607080]">{activity.data?.enabled ? "No investment activity has been received yet. Connect a supported investment account, then sync again. History coverage depends on the institution." : "Investment transaction history is not enabled. Open Local setup to review the opt-in and Plaid product access requirements."}</div>}
+      </Card>
+
       <Card className="mt-4 min-w-0 p-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
@@ -99,7 +132,7 @@ export function InvestmentsView() {
               <h2 className="text-lg font-semibold">How contributions compound</h2>
             </div>
             <p className="mt-1 text-xs text-[#7b8792]">
-              Ten-year range using your current balance and a {formatCurrency(data.profile?.monthlyInvestmentContribution ?? 1750)} monthly contribution
+              Ten-year range using your current balance and a {formatCurrency(data.profile.monthlyInvestmentContribution)} monthly contribution
             </p>
           </div>
           <div className="grid grid-cols-2 gap-6 rounded-lg bg-[#fbfcfa] px-4 py-3">

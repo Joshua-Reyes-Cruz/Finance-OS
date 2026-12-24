@@ -104,6 +104,52 @@ npm run local:check
 
 The check never prints the credential values.
 
+### Connect a brokerage or retirement account separately
+
+Use **Local setup → Connect investment account** rather than the standard bank
+connection. The dedicated Link session requests `investments`, not required
+`transactions`, so Plaid can offer institutions that support only investment
+accounts. In Sandbox this Link flow is available by default. For real mode,
+first obtain Plaid Production Investments access, verify institution coverage
+and billing in the Plaid Dashboard, then add to your existing `.env.local`:
+
+```dotenv
+FINANCE_OS_PLAID_INVESTMENTS_ENABLED=true
+```
+
+To opt into **separate investment transaction history**, review the additional
+Plaid Investments Transactions product/subscription cost and enable:
+
+```dotenv
+FINANCE_OS_PLAID_INVESTMENT_HISTORY_ENABLED=true
+```
+
+Restart Finance OS after editing `.env.local`. On Sync, Finance OS requests up
+to 730 days of provider-authorized history, reads every returned page, and
+stores the results in a distinct investment activity ledger. It does not treat
+trades, dividends, or investment-account cash movements as bank income,
+spending, or verified contributions. A short history, empty result, or
+`PRODUCT_NOT_READY` does not imply missing money; the provider may still be
+preparing history or may not support that institution/account. A local retry
+can pull more history when Plaid makes it available. Fidelity brokerage and
+NetBenefits workplace-plan availability must be tested in the authorized real
+Link session; this code cannot grant access that Plaid has not approved.
+
+### Repair an existing connection
+
+Open **Local setup → Coverage by institution → Repair connection**. This opens
+Plaid Link in update mode using the existing encrypted Item token. It does not
+exchange another public token or create a duplicate Item. Finance OS syncs the
+same institution after authorization and preserves the original local history.
+
+The setup page distinguishes a readable encrypted local token from a connection
+that needs reauthorization. A readable token does not prove remote consent is
+current; Sync now checks the institution through Plaid. If the local vault key
+is missing or mismatched, restore the original `token.key` and its matching
+database from a private backup. Never replace a lost key with a new one or share
+either file. Do not paste any actual Plaid credential or access token into chat
+or GitHub.
+
 ## 6. Start Finance OS
 
 ```bash

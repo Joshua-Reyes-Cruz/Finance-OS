@@ -30,6 +30,7 @@ const realDataAcknowledged = new RegExp(
   "m",
 ).test(contents);
 const oauthReady = hasValue("PLAID_REDIRECT_URI");
+const enabled = (name) => new RegExp(`^${name}=\\s*(true|1|yes|on)\\s*$`, "mi").test(contents);
 
 console.log(`Node.js: ready (${process.versions.node})`);
 console.log(".env.local: ready");
@@ -38,9 +39,11 @@ console.log(`Plaid Sandbox secret: ${sandboxSecretReady ? "present" : "missing"}
 console.log(`Plaid Production secret: ${productionSecretReady ? "present" : "not configured"}`);
 console.log(`Real-data acknowledgement: ${realDataAcknowledged ? "present" : "not configured"}`);
 console.log(`OAuth redirect URI: ${oauthReady ? "present" : "not configured"}`);
+console.log(`Real investment-only Link: ${enabled("FINANCE_OS_PLAID_INVESTMENTS_ENABLED") ? "enabled" : "disabled (Sandbox remains available)"}`);
+console.log(`Investment transaction history: ${enabled("FINANCE_OS_PLAID_INVESTMENT_HISTORY_ENABLED") ? "enabled" : "disabled (optional billing-aware opt-in)"}`);
 console.log("Docker: not required");
 console.log(".NET: not required");
 
-if (!clientReady || !sandboxSecretReady) {
+if (!clientReady || (!sandboxSecretReady && !(productionSecretReady && realDataAcknowledged))) {
   process.exitCode = 1;
 }

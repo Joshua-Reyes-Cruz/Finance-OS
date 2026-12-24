@@ -107,6 +107,22 @@ test("renders the local historical coverage audit", async () => {
   assert.match(html, /Historical data coverage/);
   assert.match(html, /Plaid maximum/);
   assert.match(html, /Net-worth observations/);
+  assert.match(html, /Connect investment account/);
+  assert.match(html, /Investment activity/);
+});
+
+test("renders the separate investment activity and expanded financial timeline", async () => {
+  const workerUrl = new URL("../dist/server/index.js", import.meta.url);
+  workerUrl.searchParams.set("investment-ledger", `${process.pid}-${Date.now()}`);
+  const { default: worker } = await import(workerUrl.href);
+  const env = { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } };
+  const context = { waitUntil() {}, passThroughOnException() {} };
+  const investments = await worker.fetch(new Request("http://localhost/investments", { headers: { accept: "text/html" } }), env, context);
+  assert.equal(investments.status, 200);
+  assert.match(await investments.text(), /Investment activity/i);
+  const timeline = await worker.fetch(new Request("http://localhost/timeline", { headers: { accept: "text/html" } }), env, context);
+  assert.equal(timeline.status, 200);
+  assert.match(await timeline.text(), /Financial activity history/i);
 });
 
 test("renders transaction diagnostics without account-creation controls", async () => {

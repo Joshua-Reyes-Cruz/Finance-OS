@@ -74,8 +74,10 @@ The operational tables are:
 - `institutions`
 - `accounts`
 - `transactions`
+- `investment_transactions` (separate securities/cash activity, never bank-flow totals)
 - `recurring_transactions`
 - `sync_history`
+- `monthly_plans` (per-month plan JSON in the isolated local vault)
 
 Two evidence tables support graphs without inventing data:
 
@@ -105,13 +107,21 @@ user and no authentication boundary.
 The Plaid Client ID, secret, access token, and encryption key are never returned
 by readiness or dashboard endpoints.
 
+The local key and its database must be backed up together. If a database has
+encrypted Plaid tokens but the matching key is missing, startup stops instead
+of generating a replacement. Setup reports unreadable tokens without revealing
+them. Link update mode obtains a short-lived Link token using the existing
+Item access token and then syncs the same Item; it does not exchange a new
+public token. OAuth stores only the expiring Link session and its routing
+metadata locally in the browser until completion.
+
 ## Synchronization pipeline
 
 1. `/accounts/get` upserts account identity, type, and balances.
-2. `/transactions/sync` applies added, modified, and removed rows.
-3. Each Institution stores its incremental transaction cursor.
+2. `/transactions/sync` collects complete pages of added, modified, and removed rows and restarts from the original cursor if pagination is invalidated.
+3. Each Institution stores its cursor in the same SQLite transaction as those rows; concurrent syncs for that Item coalesce.
 4. `/transactions/recurring/get` imports supported recurring outflows.
-5. `/investments/holdings/get` imports supported securities and holdings.
+5. `/investments/holdings/get` imports supported securities and holdings. An investment-only item skips standard transaction and recurring endpoints; separately opt-in `/investments/transactions/get` keeps provider activity in its own paginated ledger and preserves previously received history if a later request fails.
 6. Current account balances are recorded as observed daily snapshots.
 7. `sync_history` records success, failure, counts, and completion time.
 8. Snapshot calculations derive cards, charts, insights, and forecasts.
@@ -125,6 +135,11 @@ month; holdings snapshots remain the source of account balances and gains.
 
 Optional recurring or investment endpoints can be unavailable without
 discarding core account and transaction data.
+
+The investment-activity ledger is evidence for future contribution reconciliation,
+not an automatic contribution classifier. A trade, dividend, or internal transfer
+is not necessarily new wealth. Payroll, bank transfers, investment movements,
+and dated balances must be deduplicated before contributing to Money Flow.
 
 ## Sign and classification rules
 
@@ -179,11 +194,14 @@ advice.
 | `GET` | `/api/transactions` | Searchable transaction ledger |
 | `GET` | `/api/spending` | Categories and cash-flow history |
 | `GET` | `/api/investments` | Holdings and allocation |
+| `GET` | `/api/investment-activity?offset=&limit=` | Paginated investment activity (separate from bank transactions) |
 | `GET` | `/api/subscriptions` | Recurring charges |
 | `GET` | `/api/insights` | Prioritized deterministic observations |
-| `GET` | `/api/timeline` | Financial events |
+| `GET` | `/api/timeline?offset=&limit=` | Paginated financial events |
+| `GET/PUT` | `/api/monthly-plans/YYYY-MM` | Read/save a month in the local planning vault |
 | `POST` | `/api/plaid/link-token` | Create Plaid Link token |
 | `POST` | `/api/plaid/exchange` | Exchange token and perform first sync |
+| `POST` | `/api/plaid/update-complete` | Sync an existing Item after Link update mode |
 | `POST` | `/api/sync/plaid` | Manual incremental synchronization |
 
 ## Security posture
@@ -205,7 +223,7 @@ Before any remote backend:
 - use a managed secret store and database;
 - use TLS end to end;
 - encrypt backups;
-- implement Plaid webhooks and update mode;
+- implement validated Plaid webhooks and remote-safe authorization around update mode;
 - add structured logs without financial payloads;
 - add data retention and deletion controls; and
 - complete a formal threat model.

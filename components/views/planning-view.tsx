@@ -30,20 +30,11 @@ export function PlanningView() {
     data.metrics.find((metric) => metric.id === "income")?.value ?? 0;
   const spending =
     data.metrics.find((metric) => metric.id === "spending")?.value ?? 0;
-  const profile = data.profile ?? {
-    checkingFloor: 2000,
-    emergencyFundTarget: 10000,
-    monthlyInvestmentContribution: 1750,
-    primaryGoal: "Primary goal",
-    primaryGoalTarget: 120000,
-    primaryGoalDate: "2030",
-    timeZone: "Local",
-  };
+  const profile = data.profile;
 
   const [oneTimeInvestment, setOneTimeInvestment] = useState(5000);
-  const [monthlyContribution, setMonthlyContribution] = useState(
-    profile.monthlyInvestmentContribution,
-  );
+  const [monthlyContributionOverride, setMonthlyContribution] = useState<number | null>(null);
+  const monthlyContribution = monthlyContributionOverride ?? profile.monthlyInvestmentContribution;
   const [years, setYears] = useState(10);
 
   const projection = useMemo(

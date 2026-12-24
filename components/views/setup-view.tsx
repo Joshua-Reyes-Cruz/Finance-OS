@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   Check,
   CircleAlert,
@@ -21,12 +22,14 @@ import { Card } from "@/components/ui/card";
 import {
   financeApiBase,
   financeApiEnabled,
+  invalidateAllFinanceData,
   useFinanceData,
   useSetupStatus,
 } from "@/lib/use-finance-data";
 import { cn, formatCurrency } from "@/lib/utils";
 
 export function SetupView() {
+  const queryClient = useQueryClient();
   const {
     data: status,
     isError,
@@ -114,7 +117,7 @@ export function SetupView() {
           ? `Sync finished · ${result.added} new · ${attention} institution${attention === 1 ? "" : "s"} need attention${result.failures[0] ? ` · ${result.failures[0].institution}: ${result.failures[0].code}` : ""}. Open Transactions for the full pipeline report.`
           : `Synced ${result.institutions} institution${result.institutions === 1 ? "" : "s"} · ${result.added} new · ${result.modified} updated.`,
       );
-      await refetch();
+      await invalidateAllFinanceData(queryClient);
     } catch {
       setSyncMessage("Refresh failed. Check the API output for the institution that needs attention.");
     } finally {
@@ -229,6 +232,7 @@ export function SetupView() {
 
           <div className="mt-5 flex flex-wrap items-center gap-2 border-t pt-5">
             <PlaidConnectButton />
+            <PlaidConnectButton mode="investments" disabled={!status?.investmentLinkEnabled} />
             <Button
               variant="outline"
               size="sm"
@@ -245,6 +249,9 @@ export function SetupView() {
             {syncMessage ? (
               <p className="basis-full pt-2 text-xs text-[#607080]">{syncMessage}</p>
             ) : null}
+            <p className="basis-full text-xs leading-5 text-[#71808e]">
+              Investment-only Link uses the Investments product, so supported brokerage and retirement institutions can be selected without requiring bank Transactions. {status?.investmentLinkEnabled ? "Investment Link is enabled." : "Enable FINANCE_OS_PLAID_INVESTMENTS_ENABLED=true only after obtaining Production access and reviewing Plaid billing."} {status?.investmentHistoryEnabled ? "Investment activity sync is enabled." : "Investment transaction history is a separate opt-in: FINANCE_OS_PLAID_INVESTMENT_HISTORY_ENABLED=true."}
+            </p>
           </div>
         </Card>
 
@@ -366,6 +373,11 @@ export function SetupView() {
             value={(coverage?.payrollStatementCount ?? 0).toLocaleString()}
             detail={coverage?.oldestPayrollDate ? `${coverage.payrollMonths} months · ${formatCoverageDate(coverage.oldestPayrollDate)} to ${formatCoverageDate(coverage.newestPayrollDate)}` : "Import from Money Flow for gross-pay detail"}
           />
+          <CoverageMetric
+            label="Investment activity"
+            value={(coverage?.investmentTransactionCount ?? 0).toLocaleString()}
+            detail={coverage?.oldestInvestmentTransactionDate ? `${formatCoverageDate(coverage.oldestInvestmentTransactionDate)} to ${formatCoverageDate(coverage.newestInvestmentTransactionDate ?? undefined)}` : status?.investmentHistoryEnabled ? "Waiting for supported investment history" : "Optional connection history is disabled"}
+          />
         </div>
 
         {coverage?.institutions.length ? (
@@ -381,6 +393,13 @@ export function SetupView() {
                     <p className="mt-0.5 text-xs text-[#74808d]">
                       {institution.accountCount} account{institution.accountCount === 1 ? "" : "s"} · {institution.transactionCount.toLocaleString()} transactions · {institution.source === "manual" ? "Manual CSV" : "Plaid"}
                     </p>
+                    {institution.source === "plaid" && <div className="mt-2 flex flex-wrap items-center gap-2">
+                      <span className={cn("rounded-full px-2 py-1 text-[10px] font-semibold", institution.tokenState === "stored" ? "bg-[#edf4ee] text-[#168467]" : "bg-[#fff4df] text-[#9a6225]")}>
+                        {institution.tokenState === "stored" ? "Encrypted token readable" : institution.tokenState === "key_mismatch" ? "Restore original token key" : "Reauthorization needed"}
+                      </span>
+                      {institution.tokenState !== "key_mismatch" && <PlaidConnectButton mode="update" institutionId={institution.id} disabled={!status?.plaidConfigured} />}
+                    </div>}
+                    {institution.investmentAccountCount > 0 && <p className="mt-2 text-xs text-[#74808d]">{institution.investmentTransactionCount.toLocaleString()} investment activities · {institution.investmentState.replaceAll("_", " ")}{institution.investmentErrorCode ? ` · ${institution.investmentErrorCode}` : ""}</p>}
                   </div>
                   <div className="text-xs text-[#526171] sm:text-right">
                     <p className="font-semibold">{institution.calendarSpanDays ? `${institution.calendarSpanDays.toLocaleString()}-day span` : "No transactions yet"}</p>
@@ -405,7 +424,7 @@ export function SetupView() {
         ) : null}
 
         <div className="border-t border-[#e7d2ad] bg-[#fff9ed] px-5 py-4 text-xs leading-5 text-[#806b53]">
-          Existing Plaid connections cannot have their original history window increased in place. If an older connection shows a short span, reconnect it through Plaid Link for a fresh 730-day request. For unsupported institutions or investment activity, add a manual CSV institution from Accounts. Finance OS never removes a connection automatically.
+          Repair connection renews an existing Plaid authorization without creating a new Item or deleting local history. It does not increase the original bank-history window. Investment history is separate, may be limited by the institution, and is never counted as bank spending or income. Finance OS never removes a connection automatically.
         </div>
       </Card>
 
@@ -413,7 +432,7 @@ export function SetupView() {
         <Card className="p-5">
           <p className="text-xs font-medium text-[#71808e]">Checking floor</p>
           <p className="mt-2 text-2xl font-bold">
-            {formatCurrency(financeData.profile?.checkingFloor ?? 2000)}
+            {financeData.profile.checkingFloor > 0 ? formatCurrency(financeData.profile.checkingFloor) : "Not configured"}
           </p>
           <p className="mt-2 text-xs text-[#7b8792]">Configurable in your local profile</p>
         </Card>

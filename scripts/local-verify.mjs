@@ -26,6 +26,11 @@ try {
   console.log(`Partial syncs: ${setup.partialSyncs}`);
   console.log(`Data mode: ${setup.dataMode}`);
   console.log(`Transactions stored: ${diagnostics.storedTransactions}`);
+  console.log(`Investment Link: ${setup.investmentLinkEnabled ? "enabled" : "not enabled"}`);
+  console.log(`Investment activity: ${setup.investmentHistoryEnabled ? "enabled" : "not enabled"} · ${setup.dataCoverage.investmentTransactionCount} stored rows`);
+  for (const institution of setup.dataCoverage.institutions) {
+    if (institution.source === "plaid") console.log(`Connection readiness: ${institution.institution} · ${institution.tokenState} · investment history ${institution.investmentState}`);
+  }
   for (const institution of diagnostics.institutions) {
     console.log(
       `Transaction source: ${institution.institution} · ${institution.state} · ${institution.transactionCount} rows${institution.errorCode ? ` · ${institution.errorCode}` : ""}`,

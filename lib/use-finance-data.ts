@@ -1,11 +1,14 @@
 "use client";
 
-import { useQuery, type QueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, type QueryClient } from "@tanstack/react-query";
 import { demoSnapshot } from "./demo-data";
 import type {
   CalendarMonthData,
   FinanceSnapshot,
+  InvestmentActivity,
+  MonthlyPlanItem,
   SetupStatus,
+  TimelinePage,
   Transaction,
   TransactionDiagnostics,
 } from "./types";
@@ -15,6 +18,21 @@ export const financeApiEnabled =
   process.env.NEXT_PUBLIC_FINANCE_API === "true" ||
   Boolean(process.env.NEXT_PUBLIC_API_BASE_URL);
 
+function emptyLocalSnapshot(): FinanceSnapshot {
+  const now = new Date();
+  const month = now.toISOString().slice(0, 7);
+  const moneyFlow = { month, periodLabel: new Intl.DateTimeFormat("en-US", { month: "long", year: "numeric", timeZone: "UTC" }).format(now), externalIncome: 0, actualSpending: 0, netRetained: 0, internalTransfers: 0, matchedTransferCount: 0, reviewTransferCount: 0, classificationCoverage: 0, transactionCount: 0, categories: [] };
+  // A real local session must never briefly present synthetic demo balances.
+  // The shell identifies loading/offline status while the API is unavailable.
+  return {
+    asOf: "Waiting for local data",
+    metrics: demoSnapshot.metrics.map(({ id, label }) => ({ id, label, value: 0, change: 0, direction: "neutral" })),
+    moneyFlow, moneyFlowHistory: [moneyFlow], cashFlow: [], netWorthHistory: [], cashForecast: [], investmentProjection: [],
+    categories: [], transactions: [], accounts: [], subscriptions: [], holdings: [], insights: [], timeline: [],
+    profile: { checkingFloor: 0, emergencyFundTarget: 0, monthlyInvestmentContribution: 0, primaryGoal: "Not configured", primaryGoalTarget: 0, primaryGoalDate: "Not configured", timeZone: "Local" },
+  };
+}
+
 export async function invalidateAllFinanceData(queryClient: QueryClient) {
   await Promise.all([
     queryClient.invalidateQueries({ queryKey: ["finance-snapshot"] }),
@@ -22,6 +40,8 @@ export async function invalidateAllFinanceData(queryClient: QueryClient) {
     queryClient.invalidateQueries({ queryKey: ["finance-transaction-diagnostics"] }),
     queryClient.invalidateQueries({ queryKey: ["finance-calendar-month"] }),
     queryClient.invalidateQueries({ queryKey: ["finance-setup-status"] }),
+    queryClient.invalidateQueries({ queryKey: ["finance-investment-activity"] }),
+    queryClient.invalidateQueries({ queryKey: ["finance-timeline"] }),
   ]);
 }
 
@@ -42,14 +62,15 @@ async function getSnapshot(): Promise<FinanceSnapshot> {
 }
 
 export function useFinanceData() {
-  return useQuery({
+  const query = useQuery({
     queryKey: ["finance-snapshot"],
     queryFn: getSnapshot,
-    placeholderData: demoSnapshot,
+    placeholderData: financeApiEnabled ? emptyLocalSnapshot() : demoSnapshot,
     staleTime: 60_000,
     retry: 1,
     refetchOnWindowFocus: false,
   });
+  return { ...query, data: query.data ?? (financeApiEnabled ? emptyLocalSnapshot() : demoSnapshot) };
 }
 
 async function getTransactions() {
@@ -64,13 +85,45 @@ async function getTransactions() {
 }
 
 export function useTransactionsData() {
-  return useQuery({
+  const query = useQuery({
     queryKey: ["finance-transactions"],
     queryFn: getTransactions,
     placeholderData: financeApiEnabled ? [] : demoSnapshot.transactions,
     staleTime: 60_000,
     retry: 1,
     refetchOnWindowFocus: false,
+  });
+  return { ...query, data: query.data ?? (financeApiEnabled ? [] : demoSnapshot.transactions) };
+}
+
+export function useInvestmentActivity(offset = 0, limit = 50) {
+  return useQuery({
+    queryKey: ["finance-investment-activity", offset, limit],
+    queryFn: async (): Promise<InvestmentActivity> => {
+      if (!financeApiEnabled) return { enabled: false, total: 0, oldestDate: null, newestDate: null, entries: [] };
+      const response = await fetch(`${financeApiBase}/api/investment-activity?offset=${offset}&limit=${limit}`);
+      if (!response.ok) throw new Error("Investment activity is temporarily unavailable.");
+      return response.json();
+    },
+    staleTime: 30_000,
+  });
+}
+
+export function useTimelineData(limit = 50) {
+  return useInfiniteQuery({
+    queryKey: ["finance-timeline", limit],
+    initialPageParam: 0,
+    queryFn: async ({ pageParam }): Promise<TimelinePage> => {
+      if (!financeApiEnabled) return { total: demoSnapshot.timeline.length, events: demoSnapshot.timeline.slice(pageParam, pageParam + limit) };
+      const response = await fetch(`${financeApiBase}/api/timeline?offset=${pageParam}&limit=${limit}`);
+      if (!response.ok) throw new Error("Timeline could not be loaded.");
+      return response.json();
+    },
+    getNextPageParam: (last, pages) => {
+      const loaded = pages.reduce((sum, page) => sum + page.events.length, 0);
+      return loaded < last.total && last.events.length ? loaded : undefined;
+    },
+    staleTime: 30_000,
   });
 }
 
@@ -144,6 +197,27 @@ export function useCalendarMonthData(month: string, enabled = true) {
     retry: 1,
     refetchOnWindowFocus: false,
   });
+}
+
+type MonthlyPlanResponse = { month: string; items: MonthlyPlanItem[] | null; updatedAt: string | null };
+
+export function useMonthlyPlan(month: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ["finance-monthly-plan", month],
+    enabled: financeApiEnabled && enabled,
+    queryFn: async (): Promise<MonthlyPlanResponse> => {
+      const response = await fetch(`${financeApiBase}/api/monthly-plans/${encodeURIComponent(month)}`);
+      if (!response.ok) throw new Error("The saved monthly plan could not be loaded.");
+      return response.json();
+    },
+    staleTime: 30_000,
+  });
+}
+
+export async function saveMonthlyPlan(month: string, items: MonthlyPlanItem[]): Promise<MonthlyPlanResponse> {
+  const response = await fetch(`${financeApiBase}/api/monthly-plans/${encodeURIComponent(month)}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ items }) });
+  if (!response.ok) throw new Error("The monthly plan could not be saved to the local vault.");
+  return response.json();
 }
 
 function buildDemoCalendarMonth(month: string): CalendarMonthData {
@@ -305,6 +379,8 @@ async function getSetupStatus(): Promise<SetupStatus> {
       databaseReady: false,
       plaidConfigured: false,
       plaidEnvironment: "demo",
+      investmentLinkEnabled: false,
+      investmentHistoryEnabled: false,
       connectionMode: "sandbox",
       oauthConfigured: false,
       realDataAcknowledged: true,
@@ -328,6 +404,9 @@ async function getSetupStatus(): Promise<SetupStatus> {
         oldestPayrollDate: demoSnapshot.payroll?.firstPayDate ?? null,
         newestPayrollDate: demoSnapshot.payroll?.lastPayDate ?? null,
         payrollMonths: demoSnapshot.payroll?.monthCount ?? 0,
+        investmentTransactionCount: 0,
+        oldestInvestmentTransactionDate: null,
+        newestInvestmentTransactionDate: null,
         institutions: [],
       },
       connectedInstitutions: 0,
